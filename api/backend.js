@@ -1,4 +1,5 @@
 'use strict';
+const { inflateRawSync } = require('node:zlib');
 const {
   fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin,
   clientIp, rateLimit, hashPassword, randomId, randomPassword, getSessionUser,
@@ -26,6 +27,16 @@ async function queryRows(query, label) {
   const { data, error } = await query;
   if (error) { console.error(`[ArixSchool DB] ${label}:`, error.code || error.message); throw new Error(`${label} failed`); }
   return data || [];
+}
+async function queryAllPages(queryFactory, label, maxRows = 50000) {
+  const pageSize = 1000; const all = [];
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const to = Math.min(from + pageSize - 1, maxRows - 1);
+    const page = await queryRows(queryFactory().range(from, to), label);
+    all.push(...page);
+    if (page.length < pageSize) return all;
+  }
+  fail(413, `This class has too many ${label} to prepare a complete report in one request. Narrow the school records or contact your administrator.`);
 }
 async function queryOne(query, label) {
   const { data, error } = await query;
@@ -95,7 +106,7 @@ async function accessibleClassIds(db, user) {
   return [...new Set([...classAssignments.map(x => x.class_id), ...subjects.map(x => x.class_id)])];
 }
 async function getStudentProfile(db, user) {
-  return queryOne(db.from('student_profiles').select('user_id,school_id,class_id,address,mobile,house,date_of_birth,created_at').eq('school_id', user.school_id).eq('user_id', user.id).maybeSingle(), 'student profile');
+  return queryOne(db.from('student_profiles').select('user_id,school_id,class_id,roll_no,archived_roll_no,address,mobile,house,date_of_birth,created_at').eq('school_id', user.school_id).eq('user_id', user.id).maybeSingle(), 'student profile');
 }
 async function listStudents(db, user, classId = null, studentId = null) {
   if (user.role === 'student') studentId = user.id;
@@ -111,7 +122,7 @@ async function listStudents(db, user, classId = null, studentId = null) {
     if (!targetProfile || !allowedIds.includes(targetProfile.class_id)) fail(403, 'That student is not in an allocated class.');
     if (classId && targetProfile.class_id !== classId) fail(403, 'That student does not belong to the selected class.');
   }
-  let profileQuery = db.from('student_profiles').select('user_id,school_id,class_id,address,mobile,house,date_of_birth,created_at').eq('school_id', user.school_id).limit(1000);
+  let profileQuery = db.from('student_profiles').select('user_id,school_id,class_id,roll_no,archived_roll_no,address,mobile,house,date_of_birth,created_at').eq('school_id', user.school_id).limit(1000);
   if (classId) profileQuery = profileQuery.eq('class_id', classId);
   if (studentId) profileQuery = profileQuery.eq('user_id', studentId);
   else if (user.role === 'teacher') profileQuery = allowedIds.length ? profileQuery.in('class_id', allowedIds) : null;
@@ -119,7 +130,8 @@ async function listStudents(db, user, classId = null, studentId = null) {
   const profiles = profileQuery ? await queryRows(profileQuery, 'student profiles') : [];
   const ids = profiles.map(p => p.user_id);
   if (!ids.length) return [];
-  const users = await queryRows(db.from('school_users').select('id,login_id,full_name,created_at,active').eq('school_id', user.school_id).eq('role', 'student').in('id', ids).order('full_name').limit(1000), 'student list');
+  let users = await queryRows(db.from('school_users').select('id,login_id,full_name,created_at,active').eq('school_id', user.school_id).eq('role', 'student').in('id', ids).order('full_name').limit(1000), 'student list');
+  if (user.role === 'teacher') users = users.filter(u => u.active);
   const classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).in('id', [...new Set(profiles.map(p => p.class_id))]).limit(1000), 'student class names');
   const profileById = new Map(profiles.map(p => [p.user_id, p]));
   const classById = new Map(classes.map(c => [c.id, c]));
@@ -161,13 +173,18 @@ async function insertTeacher(db, user, fullName) {
 }
 async function createStudent(db, user, body) {
   const classId = ensureUuid(body.classId, 'Class');
-  await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
+  const cls = await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
   const fullName = textField(body.fullName, 'Student name', 1, 120);
   const address = optionalText(body.address, 'Address', 500) || '';
   const mobile = optionalText(body.mobile, 'Mobile number', 32) || '';
   const house = optionalText(body.house, 'House', 60) || '';
+  const rollNo = optionalText(body.rollNo, 'Roll number', 40) || '';
   const dateOfBirth = dateValue(body.dateOfBirth, 'Date of birth', true);
   if (dateOfBirth && dateOfBirth > new Date().toISOString().slice(0, 10)) fail(400, 'Date of birth cannot be in the future.');
+  if (rollNo) {
+    const rollRows = await queryRows(db.from('student_profiles').select('roll_no').eq('school_id', user.school_id).eq('class_id', classId).limit(2000), 'roll number duplicate check');
+    if (rollRows.some(r => String(r.roll_no || '').trim().toLowerCase() === rollNo.toLowerCase())) fail(409, `Roll number ${rollNo} already exists in ${cls.name}${cls.section ? ` · ${cls.section}` : ''}.`);
+  }
   for (let i = 0; i < 4; i++) {
     const loginId = randomId('ARX-STU-', 6);
     const password = randomPassword(18);
@@ -175,18 +192,136 @@ async function createStudent(db, user, body) {
     const { data, error } = await db.rpc('create_student_account', {
       p_school_id: user.school_id, p_class_id: classId, p_created_by: user.id, p_login_id: loginId,
       p_full_name: fullName, p_password_salt: hashed.password_salt, p_password_hash: hashed.password_hash,
-      p_address: address, p_mobile: mobile, p_house: house, p_date_of_birth: dateOfBirth
+      p_address: address, p_mobile: mobile, p_house: house, p_date_of_birth: dateOfBirth, p_roll_no: rollNo
     });
     if (error) { console.error('[ArixSchool DB] student creation:', error.code || error.message); throw new Error('student creation failed'); }
     if (data && data.ok) {
-      await audit(db, user, 'student_created', 'student', data.user_id, { classId, loginId });
-      return { student: { id: data.user_id, loginId, fullName, classId }, credentials: { loginId, password } };
+      await audit(db, user, 'student_created', 'student', data.user_id, { classId, loginId, rollNo: rollNo || null });
+      return { student: { id: data.user_id, loginId, fullName, classId, className: cls.name, section: cls.section, rollNo }, credentials: { loginId, password } };
     }
     if (data && data.error === 'credential_conflict') continue;
-    fail(400, 'Student could not be created. Check the class and try again.');
+    if (data && data.error === 'duplicate_roll') fail(409, `Roll number ${rollNo} already exists in this class.`);
+    fail(400, 'Student could not be created. Check the class and student details.');
   }
   fail(503, 'Could not generate a unique student ID. Please try again.');
 }
+
+function xmlUnescape(value) {
+  return String(value || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+function csvRows(text) {
+  const rows = []; let row = [], field = '', quoted = false;
+  text = String(text || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else field += ch;
+    } else if (ch === '"' && field.length === 0) quoted = true;
+    else if (ch === ',') { row.push(field); field = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.some(v => String(v).trim() !== '')) rows.push(row);
+      row = [];
+    } else field += ch;
+  }
+  row.push(field); if (row.some(v => String(v).trim() !== '')) rows.push(row);
+  if (quoted) fail(400, 'The CSV file contains an unfinished quoted field.');
+  return rows;
+}
+function zipFileEntries(buffer) {
+  const sig = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  const eocd = buffer.lastIndexOf(sig);
+  if (eocd < 0 || eocd + 22 > buffer.length) fail(400, 'The Excel workbook is invalid.');
+  const count = buffer.readUInt16LE(eocd + 10);
+  let cursor = buffer.readUInt32LE(eocd + 16);
+  if (!count || count > 2000 || cursor >= buffer.length) fail(400, 'The Excel workbook is invalid.');
+  const entries = new Map(); let totalUnpacked = 0;
+  for (let i = 0; i < count; i++) {
+    if (cursor + 46 > buffer.length || buffer.readUInt32LE(cursor) !== 0x02014b50) fail(400, 'The Excel workbook is invalid.');
+    const method = buffer.readUInt16LE(cursor + 10), packed = buffer.readUInt32LE(cursor + 20), unpacked = buffer.readUInt32LE(cursor + 24);
+    const nameLen = buffer.readUInt16LE(cursor + 28), extraLen = buffer.readUInt16LE(cursor + 30), commentLen = buffer.readUInt16LE(cursor + 32), localOffset = buffer.readUInt32LE(cursor + 42);
+    const name = buffer.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+    cursor += 46 + nameLen + extraLen + commentLen;
+    totalUnpacked += unpacked;
+    if (unpacked > 4 * 1024 * 1024 || totalUnpacked > 8 * 1024 * 1024 || localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) fail(400, 'The Excel workbook is too large or invalid.');
+    const localNameLen = buffer.readUInt16LE(localOffset + 26), localExtraLen = buffer.readUInt16LE(localOffset + 28);
+    const dataOffset = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataOffset + packed > buffer.length) fail(400, 'The Excel workbook is incomplete.');
+    const compressed = buffer.subarray(dataOffset, dataOffset + packed);
+    let content;
+    try { content = method === 0 ? Buffer.from(compressed) : method === 8 ? inflateRawSync(compressed, { maxOutputLength: 4 * 1024 * 1024 }) : null; }
+    catch { fail(400, 'The Excel workbook could not be read.'); }
+    if (!content) fail(400, 'This Excel compression format is not supported. Save the workbook as a standard .xlsx file and retry.');
+    entries.set(name.replace(/^\//, ''), content.toString('utf8'));
+  }
+  return entries;
+}
+function xlsxRows(buffer) {
+  const files = zipFileEntries(buffer);
+  const workbook = files.get('xl/workbook.xml');
+  const rels = files.get('xl/_rels/workbook.xml.rels');
+  if (!workbook || !rels) fail(400, 'The Excel workbook is missing its worksheet.');
+  const firstSheet = workbook.match(/<sheet\b[^>]*\br:id="([^"]+)"/);
+  if (!firstSheet) fail(400, 'The Excel workbook has no worksheet.');
+  let target = '';
+  for (const match of rels.matchAll(/<Relationship\b([^>]*)\/?\s*>/g)) {
+    const attrs = match[1], id = attrs.match(/\bId="([^"]+)"/), dest = attrs.match(/\bTarget="([^"]+)"/);
+    if (id && dest && id[1] === firstSheet[1]) { target = xmlUnescape(dest[1]); break; }
+  }
+  if (!target) fail(400, 'The first Excel worksheet could not be found.');
+  const sheetPath = target.startsWith('/') ? target.slice(1) : `xl/${target.replace(/^\.\//, '')}`;
+  const sheet = files.get(sheetPath.replace(/\/+/g, '/'));
+  if (!sheet) fail(400, 'The first Excel worksheet could not be read.');
+  const shared = [];
+  const sharedXml = files.get('xl/sharedStrings.xml') || '';
+  for (const m of sharedXml.matchAll(/<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/g)) {
+    const pieces = [...m[1].matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map(x => xmlUnescape(x[1]));
+    shared.push(pieces.join(''));
+  }
+  const rows = [];
+  const cellValue = (type, cell) => {
+    if (type === 'inlineStr') return [...cell.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map(x => xmlUnescape(x[1])).join('');
+    const v = cell.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/);
+    if (!v) return '';
+    const raw = xmlUnescape(v[1]);
+    if (type === 's') return shared[Number(raw)] ?? '';
+    if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
+    return raw;
+  };
+  for (const rm of sheet.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+    const row = [];
+    for (const cm of rm[1].matchAll(/<c\b([^>]*?)(?:>([\s\S]*?)<\/c>|\s*\/>)/g)) {
+      const attrs = cm[1], content = cm[2] || '';
+      const address = attrs.match(/\br="([A-Z]+)\d+"/i), t = attrs.match(/\bt="([^"]+)"/);
+      if (!address) continue;
+      let col = 0; for (const ch of address[1].toUpperCase()) col = col * 26 + ch.charCodeAt(0) - 64;
+      row[col - 1] = cellValue(t?.[1] || '', content);
+    }
+    rows.push(row.map(v => v == null ? '' : String(v)));
+  }
+  return rows;
+}
+function normalizedHeader(value) { return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function parseExcelDate(value) {
+  const raw = String(value == null ? '' : value).trim(); if (!raw) return { value: null, error: null };
+  let out = raw;
+  if (/^\d+(?:\.\d+)?$/.test(raw) && Number(raw) >= 20000 && Number(raw) <= 80000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(Number(raw) * 86400000)); out = d.toISOString().slice(0, 10);
+  } else if (/^\d{1,2}[/-]\d{1,2}[/-]\d{4}$/.test(raw)) {
+    const [dd, mm, yyyy] = raw.split(/[/-]/); out = `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
+  }
+  try { return { value: dateValue(out, 'Date of birth', true), error: null }; }
+  catch { return { value: null, error: 'DOB must be a valid date (DD/MM/YYYY or YYYY-MM-DD).' }; }
+}
+function rosterHeaderIndex(headers, aliases) {
+  const targets = new Set(aliases.map(normalizedHeader));
+  return headers.findIndex(h => targets.has(normalizedHeader(h)));
+}
+
+
 async function dashboard(db, user) {
   const school = await queryOne(db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).single(), 'school');
   if (user.role === 'student') {
@@ -290,9 +425,280 @@ async function handle(req, res) {
   const body = await parseBody(req); const action = String(body.action || '');
   const db = getClient();
   await rateLimit(`backend:ip:${clientIp(req)}`, 180, 60);
-  const user = await getSessionUser(req, db, res);
+  const user = await getSessionUser(req, db);
   requireUser(user);
 
+  if (action === 'parse_student_roster') {
+    requireUser(user, ['principal']);
+    await rateLimit(`roster:parse:user:${user.id}`, 12, 3600);
+    const fileName = textField(body.fileName, 'Roster file name', 1, 180);
+    const encoded = body.fileBase64;
+    if (typeof encoded !== 'string' || encoded.length < 4 || encoded.length > 700000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) fail(400, 'Choose a valid CSV or Excel roster file.');
+    const bytes = Buffer.from(encoded, 'base64');
+    if (!bytes.length || bytes.length > 512 * 1024) fail(413, 'Roster file must be 512 KB or smaller.');
+    const ext = fileName.toLowerCase().split('.').pop();
+    let rawRows;
+    if (ext === 'csv') rawRows = csvRows(bytes.toString('utf8'));
+    else if (ext === 'xlsx') rawRows = xlsxRows(bytes);
+    else fail(400, 'Upload a .csv or .xlsx file.');
+    if (rawRows.length < 2) fail(400, 'The roster needs a header row and at least one student.');
+    if (rawRows.length > 251) fail(413, 'Import up to 250 students per roster file.');
+    const headers = rawRows[0].map(v => String(v || '').trim());
+    const idx = {
+      name: rosterHeaderIndex(headers, ['student name','name','full name','fullname']),
+      className: rosterHeaderIndex(headers, ['class','class name','grade']),
+      section: rosterHeaderIndex(headers, ['section','class section']),
+      rollNo: rosterHeaderIndex(headers, ['roll no','roll number','rollno','roll']),
+      dob: rosterHeaderIndex(headers, ['dob','date of birth','dateofbirth','birth date']),
+      mobile: rosterHeaderIndex(headers, ['father mobile','father mobile number','fathermobile','parent mobile','mobile','mobile number'])
+    };
+    if (idx.name < 0 || idx.className < 0) fail(400, 'The roster must include Student Name and Class columns. Download the template for the expected headings.');
+    const classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'roster class mapping');
+    if (!classes.length) fail(400, 'Create your school classes before importing students.');
+    const existingProfiles = await queryRows(db.from('student_profiles').select('class_id,roll_no').eq('school_id', user.school_id).limit(5000), 'roster duplicate check');
+    const rollSet = new Set(existingProfiles.filter(x => String(x.roll_no || '').trim()).map(x => `${x.class_id}:${String(x.roll_no).trim().toLowerCase()}`));
+    const errors = [], rows = [];
+    for (let i = 1; i < rawRows.length; i++) {
+      const cells = rawRows[i] || [];
+      const val = n => n >= 0 ? String(cells[n] == null ? '' : cells[n]).trim() : '';
+      const fullName = val(idx.name), classText = val(idx.className), sectionText = val(idx.section), rollNo = val(idx.rollNo), dobRaw = val(idx.dob), mobile = val(idx.mobile);
+      const rowErrors = [];
+      if (!fullName || fullName.length > 120) rowErrors.push('Student Name is required (maximum 120 characters).');
+      if (!classText) rowErrors.push('Class is required.');
+      if (rollNo.length > 40) rowErrors.push('Roll No must be 40 characters or fewer.');
+      if (mobile.length > 32) rowErrors.push('Father Mobile must be 32 characters or fewer.');
+      const nrm = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const classMatches = classes.filter(c => {
+        const exact = nrm(c.name) === nrm(classText) && nrm(c.section) === nrm(sectionText);
+        const combined = nrm(`${c.name}${c.section ? ' ' + c.section : ''}`) === nrm(classText) && (!sectionText || nrm(c.section) === nrm(sectionText));
+        return exact || combined;
+      });
+      if (!classMatches.length) rowErrors.push(`Class “${classText}${sectionText ? ` · ${sectionText}` : ''}” was not found. Check the class and section columns.`);
+      if (classMatches.length > 1) rowErrors.push('Class and section are ambiguous. Fill in Section.');
+      const parsedDate = parseExcelDate(dobRaw);
+      if (parsedDate.error) rowErrors.push(parsedDate.error);
+      if (parsedDate.value && parsedDate.value > new Date().toISOString().slice(0, 10)) rowErrors.push('DOB cannot be in the future.');
+      const cls = classMatches[0];
+      if (cls && rollNo) {
+        const key = `${cls.id}:${rollNo.toLowerCase()}`;
+        if (rollSet.has(key)) rowErrors.push(`Roll No ${rollNo} is already used in ${cls.name}${cls.section ? ` · ${cls.section}` : ''}.`);
+        else rollSet.add(key);
+      }
+      if (rowErrors.length) errors.push({ rowNumber: i + 1, message: rowErrors.join(' ') });
+      else rows.push({ rowNumber: i + 1, fullName, classId: cls.id, className: cls.name, section: cls.section, rollNo, dateOfBirth: parsedDate.value, mobile, address: '', house: '' });
+    }
+    return json(res, 200, { ok: true, totalRows: rawRows.length - 1, rows, errors });
+  }
+  if (action === 'bulk_import_students') {
+    requireUser(user, ['principal']);
+    await rateLimit(`roster:import:user:${user.id}`, 12, 3600);
+    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 250) fail(400, 'Import between 1 and 250 students per roster.');
+    const seenRolls = new Set();
+    const prepared = [];
+    const classRows = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'bulk roster class list');
+    const classesById = new Map(classRows.map(c => [c.id, c]));
+    for (let i = 0; i < body.rows.length; i++) {
+      const row = body.rows[i] || {};
+      const classId = ensureUuid(row.classId, 'Class');
+      const cls = classesById.get(classId);
+      if (!cls) fail(400, 'A class could not be found in this school. No students were imported.');
+      const fullName = textField(row.fullName, 'Student name', 1, 120);
+      const rollNo = optionalText(row.rollNo, 'Roll number', 40) || '';
+      const mobile = optionalText(row.mobile, 'Mobile number', 32) || '';
+      const address = optionalText(row.address, 'Address', 500) || '';
+      const house = optionalText(row.house, 'House', 60) || '';
+      const dateOfBirth = dateValue(row.dateOfBirth, 'Date of birth', true);
+      if (dateOfBirth && dateOfBirth > new Date().toISOString().slice(0, 10)) fail(400, 'Date of birth cannot be in the future.');
+      if (rollNo) {
+        const key = `${classId}:${rollNo.toLowerCase()}`;
+        if (seenRolls.has(key)) fail(409, `Roll number ${rollNo} appears more than once in this roster.`);
+        seenRolls.add(key);
+      }
+      prepared.push({ rowNumber: Number(row.rowNumber) || i + 1, classId, className: cls.name, section: cls.section, fullName, rollNo, mobile, address, house, dateOfBirth });
+    }
+    // Generate every credential before writing. The SQL RPC below commits the complete roster
+    // or none of it, so a conflict cannot leave an unnoticed partial import.
+    const credentials = new Array(prepared.length);
+    const sqlRows = new Array(prepared.length);
+    for (let i = 0; i < prepared.length; i += 4) {
+      await Promise.all(prepared.slice(i, i + 4).map(async (row, offset) => {
+        const index = i + offset;
+        const loginId = randomId('ARX-STU-', 6);
+        const password = randomPassword(18);
+        const hashed = await hashPassword(password);
+        sqlRows[index] = {
+          class_id: row.classId, login_id: loginId, full_name: row.fullName,
+          password_salt: hashed.password_salt, password_hash: hashed.password_hash,
+          address: row.address, mobile: row.mobile, house: row.house,
+          date_of_birth: row.dateOfBirth, roll_no: row.rollNo
+        };
+        credentials[index] = {
+          rowNumber: row.rowNumber, fullName: row.fullName,
+          className: `${row.className}${row.section ? ` · ${row.section}` : ''}`,
+          section: row.section, rollNo: row.rollNo, loginId, password
+        };
+      }));
+    }
+    const { data: imported, error: importError } = await db.rpc('bulk_create_student_accounts', {
+      p_school_id: user.school_id, p_created_by: user.id, p_students: sqlRows
+    });
+    if (importError) {
+      if (importError.code === '23505') fail(409, 'The roster conflicts with an existing ID or roll number. No students were imported.');
+      console.error('[ArixSchool DB] bulk roster import:', importError.code || importError.message);
+      throw new Error('Roster import failed. No students were imported.');
+    }
+    if (!imported || imported.ok !== true || Number(imported.count) !== prepared.length) {
+      if (imported?.error === 'duplicate_roll') fail(409, 'A roll number is already used in this class. No students were imported.');
+      if (imported?.error === 'class_not_found') fail(400, 'A class could not be found. No students were imported.');
+      if (imported?.error === 'invalid_batch') fail(400, 'The roster is invalid. No students were imported.');
+      fail(409, 'The roster could not be imported safely. No students were imported.');
+    }
+    await audit(db, user, 'student_roster_import_batch', 'school', user.school_id, { count: credentials.length });
+    return json(res, 201, { ok: true, credentials, imported: credentials.length });
+  }
+  if (action === 'rotate_student_credentials') {
+    requireUser(user, ['principal','teacher']);
+    await rateLimit(`credentials:rotate:user:${user.id}`, 30, 3600);
+    const classId = ensureUuid(body.classId, 'Class');
+    await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
+    if (!Array.isArray(body.studentIds) || body.studentIds.length < 1 || body.studentIds.length > 250) fail(400, 'Generate credentials for 1 to 250 students per class.');
+    const ids = body.studentIds.map(id => ensureUuid(id, 'Student'));
+    if (new Set(ids).size !== ids.length) fail(400, 'A student was selected more than once.');
+    const profiles = await queryRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', classId).in('user_id', ids).limit(250), 'credential class validation');
+    if (profiles.length !== ids.length) fail(403, 'Every selected student must belong to this class.');
+    const users = await queryRows(db.from('school_users').select('id,login_id,full_name,active').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).in('id', ids).limit(250), 'credential student validation');
+    if (users.length !== ids.length) fail(409, 'At least one selected student is inactive. Refresh the list and retry.');
+    const profilesById = new Map(profiles.map(p => [p.user_id, p]));
+    const credentials = [], hashedRows = [];
+    // Four concurrent scrypt operations use Node's standard worker pool efficiently without
+    // keeping a large number of memory-hard password derivations in flight at once.
+    for (let i = 0; i < users.length; i += 4) {
+      const generated = await Promise.all(users.slice(i, i + 4).map(async student => {
+        const password = randomPassword(18); const hashed = await hashPassword(password);
+        return { student, password, hashed };
+      }));
+      for (const item of generated) {
+        credentials.push({ id: item.student.id, fullName: item.student.full_name, loginId: item.student.login_id, password: item.password, rollNo: profilesById.get(item.student.id)?.roll_no || '' });
+        hashedRows.push({ student_id: item.student.id, password_salt: item.hashed.password_salt, password_hash: item.hashed.password_hash });
+      }
+    }
+    // One database transaction rotates the entire class or none of it.
+    const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch', { p_school_id: user.school_id, p_class_id: classId, p_credentials: hashedRows });
+    if (error || !rotated || rotated.ok !== true || Number(rotated.count) !== ids.length) throw new Error('credential rotation failed');
+    await audit(db, user, 'student_credentials_rotated', 'class', classId, { count: credentials.length });
+    return json(res, 200, { ok: true, credentials });
+  }
+  if (action === 'promote_class') {
+    requireUser(user, ['principal']);
+    const fromClassId = ensureUuid(body.fromClassId, 'Source class');
+    const source = await classExists(db, user, fromClassId);
+    const archive = body.archive === true;
+    let target = null;
+    if (!archive) {
+      const targetClassId = ensureUuid(body.targetClassId, 'Destination class');
+      if (targetClassId === fromClassId) fail(400, 'Choose a different destination class.');
+      target = await classExists(db, user, targetClassId);
+    }
+    const profiles = await queryRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', fromClassId).limit(2000), 'promotion student list');
+    if (!profiles.length) fail(400, 'There are no students in the selected class.');
+    const ids = profiles.map(p => p.user_id);
+    const activeUsers = await queryRows(db.from('school_users').select('id').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).in('id', ids).limit(2000), 'promotion active students');
+    const activeIds = activeUsers.map(u => u.id);
+    if (!activeIds.length) fail(400, 'The selected class has no active students to promote.');
+    if (archive) {
+      const { data: archived, error } = await db.rpc('archive_student_class', { p_school_id: user.school_id, p_class_id: fromClassId });
+      if (error || !archived || archived.ok !== true || Number(archived.count) !== activeIds.length) throw new Error('student archive failed');
+      await audit(db, user, 'students_archived', 'class', fromClassId, { count: activeIds.length, className: `${source.name}${source.section ? ` · ${source.section}` : ''}` });
+      return json(res, 200, { ok: true, archived: activeIds.length, className: `${source.name}${source.section ? ` · ${source.section}` : ''}` });
+    }
+    const moving = profiles.filter(p => activeIds.includes(p.user_id));
+    const targetRolls = await queryRows(db.from('student_profiles').select('roll_no').eq('school_id', user.school_id).eq('class_id', target.id).limit(2000), 'promotion target roll numbers');
+    const targetSet = new Set(targetRolls.map(p => String(p.roll_no || '').trim().toLowerCase()).filter(Boolean));
+    const conflicts = moving.filter(p => p.roll_no && targetSet.has(String(p.roll_no).trim().toLowerCase())).map(p => p.roll_no);
+    if (conflicts.length) fail(409, `Promotion stopped: roll numbers already exist in the destination class (${[...new Set(conflicts)].slice(0, 5).join(', ')}). Correct the duplicates first.`);
+    const { data, error } = await db.from('student_profiles').update({ class_id: target.id }).eq('school_id', user.school_id).eq('class_id', fromClassId).in('user_id', activeIds).select('user_id');
+    if (error) { if (error.code === '23505') fail(409, 'Promotion stopped because of a duplicate roll number in the destination class.'); throw new Error('class promotion failed'); }
+    if (!data || data.length !== activeIds.length) throw new Error('class promotion incomplete');
+    await audit(db, user, 'students_promoted', 'class', fromClassId, { count: activeIds.length, toClassId: target.id });
+    return json(res, 200, { ok: true, promoted: activeIds.length, from: `${source.name}${source.section ? ` · ${source.section}` : ''}`, to: `${target.name}${target.section ? ` · ${target.section}` : ''}` });
+  }
+  if (action === 'generate_ai_remark') {
+    requireUser(user, ['principal','teacher']);
+    await rateLimit(`ai-remark:user:${user.id}`, 20, 3600);
+    const studentId = ensureUuid(body.studentId, 'Student');
+    const profile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', studentId).maybeSingle(), 'AI remark student profile');
+    if (!profile) fail(404, 'Student not found.');
+    await assertClassRead(db, user, profile.class_id);
+    const nameRow = await queryOne(db.from('school_users').select('full_name').eq('id', studentId).eq('school_id', user.school_id).eq('role', 'student').maybeSingle(), 'AI remark student name');
+    if (!nameRow) fail(404, 'Student not found.');
+    const [attendance, scores] = await Promise.all([
+      queryRows(db.from('attendance').select('status,attendance_date').eq('school_id', user.school_id).eq('student_id', studentId).order('attendance_date', { ascending: false }).limit(365), 'AI remark attendance'),
+      queryRows(db.from('assessment_scores').select('assessment_id,obtained_marks,class_id').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(50), 'AI remark scores')
+    ]);
+    const assessments = scores.length ? await queryRows(db.from('assessments').select('id,name,assessment_type,total_marks,subject_id,assessment_date').eq('school_id', user.school_id).in('id', [...new Set(scores.map(s => s.assessment_id))]).limit(50), 'AI remark assessments') : [];
+    const subjectIds = [...new Set(assessments.map(a => a.subject_id))];
+    const subjects = subjectIds.length ? await queryRows(db.from('school_subjects').select('id,name').eq('school_id', user.school_id).in('id', subjectIds).limit(50), 'AI remark subjects') : [];
+    const asById = new Map(assessments.map(a => [a.id, a])); const subjById = new Map(subjects.map(s => [s.id, s.name]));
+    const attendanceRate = attendance.length ? Math.round(attendance.filter(a => ['present','late'].includes(a.status)).length / attendance.length * 100) : null;
+    const recentScores = scores.map(s => {
+      const a = asById.get(s.assessment_id); if (!a || Number(a.total_marks) <= 0) return null;
+      return { subject: subjById.get(a.subject_id) || 'Subject', assessment: a.name, type: a.assessment_type, obtained: Number(s.obtained_marks), total: Number(a.total_marks), percent: Math.round(Number(s.obtained_marks) / Number(a.total_marks) * 100), date: a.assessment_date };
+    }).filter(Boolean).slice(0, 12);
+    const groqKey = String(process.env.GROQ_KEY || '').trim();
+    if (!groqKey) fail(503, 'AI remark unavailable. Please try again.', 'AI_REMARK_UNAVAILABLE');
+    let note = '';
+    try {
+      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST', headers: { 'Authorization': `Bearer ${groqKey}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({
+          model: 'openai/gpt-oss-20b', temperature: 0.35, max_completion_tokens: 160, reasoning_effort: 'low', include_reasoning: false,
+          messages: [
+            { role: 'system', content: 'Write exactly two short, constructive, empathetic sentences for a school report remark. Use only supplied attendance and marks. Do not invent results, diagnose, label, or overstate. Mention a strength and one practical area to improve where supported. If data is missing, say a little more evidence is needed. Return only the remark text.' },
+            { role: 'user', content: JSON.stringify({ studentFirstName: String(nameRow.full_name).trim().split(/\s+/)[0], attendanceRatePercent: attendanceRate, attendanceRecordsConsidered: attendance.length, recentAssessmentResults: recentScores }) }
+          ]
+        })
+      });
+      if (!response.ok) throw new Error('AI provider unavailable');
+      const result = await response.json();
+      note = String(result?.choices?.[0]?.message?.content || '').trim().replace(/^['"“”]+|['"“”]+$/g, '');
+      if (note.length < 20 || note.length > 600) throw new Error('AI response invalid');
+    } catch {
+      fail(502, 'AI remark unavailable. Please try again.', 'AI_REMARK_UNAVAILABLE');
+    }
+    await audit(db, user, 'ai_remark_generated', 'student', studentId, { attendanceRecords: attendance.length, scoreRecords: recentScores.length });
+    return json(res, 200, { ok: true, note });
+  }
+  if (action === 'report_card_data') {
+    requireUser(user, ['principal']);
+    await rateLimit(`report-cards:user:${user.id}`, 20, 3600);
+    const classId = ensureUuid(body.classId, 'Class');
+    await classExists(db, user, classId);
+    const students = await listStudents(db, user, classId);
+    if (!students.length) fail(400, 'There are no students in the selected class.');
+    const inClass = (table, select, orderColumn, maxRows = 20000) => () => {
+      let q = db.from(table).select(select).eq('school_id', user.school_id).eq('class_id', classId);
+      if (orderColumn) q = q.order(orderColumn, { ascending: false }).order('id', { ascending: true });
+      return q;
+    };
+    const [attendance, assessments, scores, remarks] = await Promise.all([
+      queryAllPages(inClass('attendance', 'id,class_id,student_id,attendance_date,status,remarks,marked_by,created_at', 'attendance_date', 50000), 'attendance records', 50000),
+      queryAllPages(inClass('assessments', 'id,class_id,subject_id,assessment_type,name,assessment_date,total_marks,created_by,created_at', 'assessment_date', 10000), 'assessment records', 10000),
+      queryAllPages(inClass('assessment_scores', 'id,class_id,assessment_id,student_id,obtained_marks,score_remarks,recorded_by,created_at', 'created_at', 20000), 'score records', 20000),
+      queryAllPages(inClass('student_remarks', 'id,class_id,student_id,category,note,assessment_id,created_by,created_at', 'created_at', 10000), 'remark records', 10000)
+    ]);
+    const subjectIds = [...new Set(assessments.map(a => a.subject_id))];
+    const subjects = subjectIds.length ? await queryRows(db.from('school_subjects').select('id,name').eq('school_id', user.school_id).in('id', subjectIds).limit(1000), 'report-card subject labels') : [];
+    const subjectById = new Map(subjects.map(x => [x.id, x.name]));
+    const assessmentById = new Map(assessments.map(a => [a.id, { ...a, subject: subjectById.get(a.subject_id) || 'Subject' }]));
+    const nameById = new Map(students.map(x => [x.id, x.full_name]));
+    return json(res, 200, { ok: true, data: {
+      students,
+      attendance: attendance.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student' })),
+      assessments: assessments.map(a => ({ ...a, subject: subjectById.get(a.subject_id) || 'Subject' })),
+      scores: scores.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment: assessmentById.get(x.assessment_id) || null })),
+      remarks: remarks.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment: x.assessment_id ? assessmentById.get(x.assessment_id) || null : null }))
+    }});
+  }
   if (action === 'dashboard') return json(res, 200, { ok: true, data: await dashboard(db, user) });
   if (action === 'list_classes') return json(res, 200, { ok: true, classes: await listClasses(db, user) });
   if (action === 'list_teachers') {
@@ -507,4 +913,3 @@ module.exports = async function backendHandler(req, res) {
   try { return await handle(req, res); }
   catch (error) { return sendError(res, error); }
 };
-
