@@ -6,6 +6,7 @@ const {
   requireUser, textField, validUuid, audit, sendError
 } = require('../lib/security');
 
+
 function ensureUuid(value, label) { if (!validUuid(value)) fail(400, `${label} is invalid.`); return value; }
 function dateValue(value, label = 'Date', optional = false) {
   if (optional && (value === undefined || value === null || value === '')) return null;
