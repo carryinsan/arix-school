@@ -290,7 +290,7 @@ async function handle(req, res) {
   const body = await parseBody(req); const action = String(body.action || '');
   const db = getClient();
   await rateLimit(`backend:ip:${clientIp(req)}`, 180, 60);
-  const user = await getSessionUser(req, db);
+  const user = await getSessionUser(req, db, res);
   requireUser(user);
 
   if (action === 'dashboard') return json(res, 200, { ok: true, data: await dashboard(db, user) });
