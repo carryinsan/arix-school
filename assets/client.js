@@ -54,6 +54,40 @@
   function navShell({school,user,items,active,onNavigate,roleLabel}){
     return `<div class="layout"><aside class="sidebar"><div class="brand" style="padding:4px 9px 7px"><div class="brand-mark">A</div><div>ArixSchool<small>School workspace</small></div></div><div class="side-school"><div class="school-bubble">${esc((school?.name||'A').slice(0,1).toUpperCase())}</div><div><strong>${esc(school?.name||'Your school')}</strong><span>${esc(school?.school_code||'School ID pending')}</span></div></div><div class="nav-label">Workspace</div><nav class="side-nav">${items.map(item=>`<button class="nav-btn ${item.id===active?'active':''}" data-nav="${esc(item.id)}"><span class="nav-icon">${item.icon}</span><span class="nav-text">${esc(item.label)}</span></button>`).join('')}</nav><div class="sidebar-bottom">Private school workspace<br>Built for focused learning.</div></aside><div class="main"><div class="main-top"><div><div class="eyebrow" style="margin:0 0 2px">${esc(roleLabel||user?.role||'Workspace')}</div><div style="font:800 16px Manrope">${esc(school?.name||'ArixSchool')}</div></div><div class="user-chip"><div class="avatar">${esc(initials(user?.fullName))}</div><div><strong>${esc(user?.fullName||'Account')}</strong><span>${esc(user?.role==='principal'?'Principal':user?.role==='teacher'?'Teacher':'Student')} · ${esc(user?.loginId||'')}</span></div><button class="btn secondary small-btn" id="sign-out">Sign out</button></div></div><main id="page-view" class="view"></main></div></div>`;
   }
+  function downloadBlob(filename, mime, content) {
+    const blob = new Blob([content], { type: mime }); const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = filename; a.style.display = 'none'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1200);
+  }
+  function printHtml(title, bodyHtml, extraCss = '', targetWindow = null) {
+    const win = targetWindow || window.open('', '_blank');
+    if (!win) { toast('Allow pop-ups to print or save this document as PDF.', 'error'); return false; }
+    win.opener = null;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>
+      *{box-sizing:border-box}body{font:14px/1.45 Arial,sans-serif;color:#162235;margin:24px}h1,h2,h3,p{margin-top:0}.print-sheet{max-width:1000px;margin:0 auto}.brand{font-size:12px;letter-spacing:2px;font-weight:800;color:#315cf5}.muted{color:#64748b}.table{width:100%;border-collapse:collapse;margin:14px 0}.table th,.table td{border:1px solid #d7deeb;padding:7px 9px;text-align:left;vertical-align:top}.table th{background:#f2f5fb;font-size:11px;text-transform:uppercase;letter-spacing:.5px}.credential{border:1px solid #ccd5e5;border-radius:8px;padding:12px;page-break-inside:avoid;margin:0 0 12px}.credential strong{word-break:break-all}.signatures{display:flex;justify-content:space-between;gap:40px;margin-top:55px}.signatures div{border-top:1px solid #7b8798;padding-top:7px;width:42%;text-align:center}.page-break{page-break-after:always;break-after:page}@page{size:A4;margin:13mm}@media print{body{margin:0}.no-print{display:none!important}.print-sheet{max-width:none}}
+      ${extraCss}
+    </style></head><body>${bodyHtml}</body></html>`;
+    win.document.open(); win.document.write(html); win.document.close();
+    const doPrint = () => { try { win.focus(); win.print(); } catch {} };
+    if (win.document.readyState === 'complete') setTimeout(doPrint, 180); else win.onload = () => setTimeout(doPrint, 180);
+    return true;
+  }
+  function downloadWord(filename, title, bodyHtml, extraCss = '') {
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>body{font-family:Arial,sans-serif;color:#162235}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ccd5e5;padding:7px;text-align:left}th{background:#f2f5fb}${extraCss}</style></head><body>${bodyHtml}</body></html>`;
+    downloadBlob(filename, 'application/msword;charset=utf-8', '\ufeff' + html);
+  }
+  function credentialExportModal(title, rows, note = 'Passwords are shown once. Deliver this sheet privately.') {
+    const safeRows = rows || [];
+    const tableRows = safeRows.map(r => `<tr><td>${esc(r.fullName || r.name)}</td><td>${esc(r.className || '')}</td><td>${esc(r.rollNo || '')}</td><td><strong>${esc(r.loginId)}</strong></td><td><strong>${esc(r.password)}</strong></td></tr>`).join('');
+    const body = `<div class="notice warning">${esc(note)}</div><p class="small muted">${safeRows.length} credential slips. Store or distribute securely; do not post this sheet publicly.</p><div class="table-wrap"><table><thead><tr><th>Student</th><th>Class</th><th>Roll No.</th><th>Student ID</th><th>Temporary password</th></tr></thead><tbody>${tableRows}</tbody></table></div><div class="form-actions" style="margin-top:16px;flex-wrap:wrap"><button class="btn" type="button" id="credential-print">Print / Save PDF</button><button class="btn secondary" type="button" id="credential-csv">Download CSV</button><button class="btn secondary" type="button" id="credential-word">Download Word</button><button class="btn secondary" type="button" id="credential-close">Done</button></div>`;
+    modal(title, body);
+    const headings = ['Student name','Class','Roll No','Student ID','Temporary password'];
+    const dataRows = safeRows.map(r => [r.fullName || r.name, r.className || '', r.rollNo || '', r.loginId, r.password]);
+    const docBody = `<main class="print-sheet"><div class="brand">ARIXSCHOOL</div><h1>${esc(title)}</h1><p>${esc(note)}</p><table class="table"><thead><tr>${headings.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${dataRows.map(row=>`<tr>${row.map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table><p class="muted">Keep credentials private. Hand these credentials to each family privately. Do not post the sheet publicly or leave it unattended.</p></main>`;
+    document.getElementById('credential-print').onclick = () => printHtml(title, docBody);
+    document.getElementById('credential-csv').onclick = () => downloadCsv('arixschool-student-credentials.csv', [headings, ...dataRows]);
+    document.getElementById('credential-word').onclick = () => downloadWord('arixschool-student-credentials.doc', title, docBody);
+    document.getElementById('credential-close').onclick = closeModal;
+  }
   async function signOut(){try{await auth('logout',{})}catch{}location.href='/school.html'}
-  window.Arix={api,auth,toast,esc,initials,dateDisplay,today,percent,schoolLabel,setBusy,modal,closeModal,credentialModal,empty,lineChart,barChart,downloadCsv,navShell,signOut};
+  window.Arix={api,auth,toast,esc,initials,dateDisplay,today,percent,schoolLabel,setBusy,modal,closeModal,credentialModal,credentialExportModal,printHtml,downloadWord,empty,lineChart,barChart,downloadCsv,navShell,signOut};
 })();
