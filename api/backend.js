@@ -430,7 +430,7 @@ async function handle(req, res) {
   requireUser(user);
 
   if (action === 'parse_student_roster') {
-    requireUser(user, ['principal']);
+    requireUser(user, ['principal','teacher']);
     await rateLimit(`roster:parse:user:${user.id}`, 12, 3600);
     const fileName = textField(body.fileName, 'Roster file name', 1, 180);
     const encoded = body.fileBase64;
@@ -454,8 +454,14 @@ async function handle(req, res) {
       mobile: rosterHeaderIndex(headers, ['father mobile','father mobile number','fathermobile','parent mobile','mobile','mobile number'])
     };
     if (idx.name < 0 || idx.className < 0) fail(400, 'The roster must include Student Name and Class columns. Download the template for the expected headings.');
-    const classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'roster class mapping');
-    if (!classes.length) fail(400, 'Create your school classes before importing students.');
+    const allowedClassIds = user.role === 'teacher' ? await accessibleClassIds(db, user) : null;
+    let classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'roster class mapping');
+    if (user.role === 'teacher') {
+      classes = classes.filter(c => allowedClassIds.includes(c.id));
+      if (!classes.length) fail(403, 'You are not assigned to any classes as a class teacher.');
+    } else if (!classes.length) {
+      fail(400, 'Create your school classes before importing students.');
+    }
     const existingProfiles = await queryRows(db.from('student_profiles').select('class_id,roll_no').eq('school_id', user.school_id).limit(5000), 'roster duplicate check');
     const rollSet = new Set(existingProfiles.filter(x => String(x.roll_no || '').trim()).map(x => `${x.class_id}:${String(x.roll_no).trim().toLowerCase()}`));
     const errors = [], rows = [];
@@ -491,18 +497,22 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, totalRows: rawRows.length - 1, rows, errors });
   }
   if (action === 'bulk_import_students') {
-    requireUser(user, ['principal']);
-    await rateLimit(`roster:import:user:${user.id}`, 12, 3600);
-    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 250) fail(400, 'Import between 1 and 250 students per roster.');
-    const seenRolls = new Set();
-    const prepared = [];
-    const classRows = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'bulk roster class list');
-    const classesById = new Map(classRows.map(c => [c.id, c]));
-    for (let i = 0; i < body.rows.length; i++) {
-      const row = body.rows[i] || {};
-      const classId = ensureUuid(row.classId, 'Class');
-      const cls = classesById.get(classId);
-      if (!cls) fail(400, 'A class could not be found in this school. No students were imported.');
+  requireUser(user, ['principal', 'teacher']);
+  await rateLimit(`roster:import:user:${user.id}`, 12, 3600);
+  if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 250) fail(400, 'Import between 1 and 250 students per roster.');
+  const seenRolls = new Set();
+  const prepared = [];
+  const allowedClassIds = user.role === 'teacher' ? await accessibleClassIds(db, user) : null;
+  const classRows = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'bulk roster class list');
+  const classesById = new Map(classRows.map(c => [c.id, c]));
+  for (let i = 0; i < body.rows.length; i++) {
+    const row = body.rows[i] || {};
+    const classId = ensureUuid(row.classId, 'Class');
+    if (user.role === 'teacher' && !allowedClassIds.includes(classId)) {
+      fail(403, 'You can only import students into classes assigned to you.');
+    }
+    const cls = classesById.get(classId);
+    if (!cls) fail(400, 'A class could not be found in this school. No students were imported.');
       const fullName = textField(row.fullName, 'Student name', 1, 120);
       const rollNo = optionalText(row.rollNo, 'Roll number', 40) || '';
       const mobile = optionalText(row.mobile, 'Mobile number', 32) || '';
