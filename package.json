@@ -1,0 +1,15 @@
+{
+  "name": "arixschool",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Role-scoped school records, attendance, assessments and learning analytics.",
+  "engines": {
+    "node": ">=20.x"
+  },
+  "scripts": {
+    "check": "node --check api/auth.js && node --check api/backend.js && node --check lib/security.js && node --check assets/client.js && node --check assets/principal.js && node --check assets/teacher.js && node --check assets/student.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.76.1"
+  }
+}
