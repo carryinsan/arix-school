@@ -139,7 +139,7 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name } });
   }
   if (action === 'me') {
-    const user = await getSessionUser(req, db);
+  const user = await getSessionUser(req, db, res);
     if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
     const [{ data: school, error: schoolError }, { data: profile, error: profileError }] = await Promise.all([
       db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).single(),
