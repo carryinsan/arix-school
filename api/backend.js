@@ -6,7 +6,6 @@ const {
   requireUser, textField, validUuid, audit, sendError
 } = require('../lib/security');
 
-
 function ensureUuid(value, label) { if (!validUuid(value)) fail(400, `${label} is invalid.`); return value; }
 function dateValue(value, label = 'Date', optional = false) {
   if (optional && (value === undefined || value === null || value === '')) return null;
@@ -59,12 +58,42 @@ async function teacherHasSubjectRole(db, user, classId, subjectId) {
   const row = await queryOne(db.from('school_subjects').select('id').eq('school_id', user.school_id).eq('class_id', classId).eq('id', subjectId).eq('teacher_id', user.id).maybeSingle(), 'subject permission lookup');
   return Boolean(row);
 }
+async function parentStudentIds(db, user) {
+  const links = await queryRows(db.from('parent_student_links').select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id).limit(100), 'parent child links');
+  return [...new Set(links.map(x => x.student_id))];
+}
+async function teacherCanEditClass(db, user, classId) {
+  if (user.role === 'principal') return true;
+  if (user.role !== 'teacher') return false;
+  const row = await queryOne(db.from('teacher_edit_permissions').select('can_edit').eq('school_id', user.school_id).eq('class_id', classId).eq('teacher_id', user.id).maybeSingle(), 'teacher edit permission');
+  return row?.can_edit === true;
+}
+async function assertCanEditClass(db, user, classId, subjectId = null) {
+  // A principal's grant authorizes edits for the teacher's allocated class, including class teachers who do not own every subject.
+  await assertCanTeachClass(db, user, classId, subjectId, false, false);
+  if (user.role === 'teacher' && !(await teacherCanEditClass(db, user, classId))) {
+    fail(403, 'Editing is not enabled for your account in this class. Ask your principal to grant edit access.');
+  }
+}
+async function assertParentOwnsStudent(db, user, studentId) {
+  if (user.role !== 'parent') return;
+  const row = await queryOne(db.from('parent_student_links').select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id).eq('student_id', studentId).maybeSingle(), 'parent child access');
+  if (!row) fail(403, 'That student is not linked to your family account.');
+}
+
 async function assertClassRead(db, user, classId) {
   const cls = await classExists(db, user, classId);
   if (user.role === 'principal') return cls;
   if (user.role === 'student') {
     const profile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', user.id).maybeSingle(), 'student class lookup');
     if (!profile || profile.class_id !== classId) fail(403, 'You do not have access to that class.');
+    return cls;
+  }
+  if (user.role === 'parent') {
+    const childIds = await parentStudentIds(db, user);
+    if (!childIds.length) fail(403, 'No students are linked to this family account yet.');
+    const children = await queryRows(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).in('user_id', childIds).limit(100), 'parent class access');
+    if (!children.some(p => p.class_id === classId)) fail(403, 'That class is not linked to your family account.');
     return cls;
   }
   if (user.role === 'teacher') {
@@ -100,6 +129,12 @@ async function accessibleClassIds(db, user) {
     const profile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', user.id).maybeSingle(), 'student class lookup');
     return profile ? [profile.class_id] : [];
   }
+  if (user.role === 'parent') {
+    const childIds = await parentStudentIds(db, user);
+    if (!childIds.length) return [];
+    const profiles = await queryRows(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).in('user_id', childIds).limit(100), 'parent child classes');
+    return [...new Set(profiles.map(p => p.class_id))];
+  }
   const [classAssignments, subjects] = await Promise.all([
     queryRows(db.from('teacher_class_assignments').select('class_id').eq('school_id', user.school_id).eq('teacher_id', user.id).limit(1000), 'teacher class assignments'),
     queryRows(db.from('school_subjects').select('class_id').eq('school_id', user.school_id).eq('teacher_id', user.id).limit(1000), 'teacher subject assignments')
@@ -112,6 +147,10 @@ async function getStudentProfile(db, user) {
 async function listStudents(db, user, classId = null, studentId = null) {
   if (user.role === 'student') studentId = user.id;
   let allowedIds = null;
+  if (user.role === 'parent') {
+    allowedIds = await parentStudentIds(db, user);
+    if (studentId && !allowedIds.includes(studentId)) fail(403, 'That student is not linked to your family account.');
+  }
   if (user.role === 'teacher') {
     allowedIds = await accessibleClassIds(db, user);
     if (classId && !allowedIds.includes(classId)) fail(403, 'That class is not allocated to your account.');
@@ -127,6 +166,7 @@ async function listStudents(db, user, classId = null, studentId = null) {
   if (classId) profileQuery = profileQuery.eq('class_id', classId);
   if (studentId) profileQuery = profileQuery.eq('user_id', studentId);
   else if (user.role === 'teacher') profileQuery = allowedIds.length ? profileQuery.in('class_id', allowedIds) : null;
+  else if (user.role === 'parent') profileQuery = allowedIds.length ? profileQuery.in('user_id', allowedIds) : null;
   if (user.role === 'principal' && !classId && !studentId) { /* intentionally school-scoped */ }
   const profiles = profileQuery ? await queryRows(profileQuery, 'student profiles') : [];
   const ids = profiles.map(p => p.user_id);
@@ -341,6 +381,10 @@ async function dashboard(db, user) {
     const assessmentById = new Map(assessments.map(a => [a.id, { ...a, subject: subjects.find(s => s.id === a.subject_id)?.name || 'Subject' }]));
     return { school, role: user.role, profile: { ...profile, class: classRow }, counts: { attendanceDays: attendance.length, assessments: scores.length }, attendance, scores: scores.map(s => ({ ...s, assessment: assessmentById.get(s.assessment_id) || null })), assessments: assessments.map(a => ({ ...a, subject: subjects.find(s => s.id === a.subject_id)?.name || 'Subject' })), remarks: remarks.map(r => ({ ...r, assessment: assessmentById.get(r.assessment_id) || null })) };
   }
+  if (user.role === 'parent') {
+    const children = await listStudents(db, user);
+    return { school, role: 'parent', counts: { children: children.length }, children: children.map(s => ({ id: s.id, loginId: s.login_id, fullName: s.full_name, active: s.active, profile: s.profile, class: s.class })) };
+  }
   const classIds = await accessibleClassIds(db, user);
   const isPrincipal = user.role === 'principal';
   const [classCount, teacherCount, studentCount, assessmentCount, attendanceCount, presentCount, classes] = await Promise.all([
@@ -360,6 +404,13 @@ async function records(db, user, body) {
   let studentId = body.studentId ? ensureUuid(body.studentId, 'Student') : null;
   let classIds;
   if (user.role === 'student') { studentId = user.id; classIds = await accessibleClassIds(db, user); }
+  else if (user.role === 'parent') {
+    if (!studentId) fail(400, 'Choose one child to view their records.');
+    await assertParentOwnsStudent(db, user, studentId);
+    const profile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', studentId).maybeSingle(), 'parent student profile');
+    if (!profile) fail(404, 'Student profile was not found.');
+    classIds = [profile.class_id];
+  }
   else if (user.role === 'teacher') {
     classIds = await accessibleClassIds(db, user);
     if (classId && !classIds.includes(classId)) fail(403, 'That class is not allocated to your account.');
@@ -429,8 +480,140 @@ async function handle(req, res) {
   const user = await getSessionUser(req, db);
   requireUser(user);
 
+  if (action === 'workspace_bootstrap') {
+    // One authenticated round trip; the remaining bounded reads run concurrently.
+    const [classes, students, editPermissions] = await Promise.all([
+      listClasses(db, user),
+      listStudents(db, user),
+      user.role === 'teacher'
+        ? queryRows(db.from('teacher_edit_permissions').select('class_id,can_edit').eq('school_id', user.school_id).eq('teacher_id', user.id).limit(2000), 'teacher edit permissions')
+        : Promise.resolve([])
+    ]);
+    return json(res, 200, { ok: true, classes, students, editPermissions });
+  }
+  if (action === 'list_teacher_edit_permissions') {
+    requireUser(user, ['principal']);
+    const permissions = await queryRows(db.from('teacher_edit_permissions').select('id,class_id,teacher_id,can_edit,updated_at').eq('school_id', user.school_id).limit(5000), 'teacher edit permissions');
+    return json(res, 200, { ok: true, permissions });
+  }
+  if (action === 'set_teacher_edit_permission') {
+    requireUser(user, ['principal']);
+    const classId = ensureUuid(body.classId, 'Class');
+    const teacherId = ensureUuid(body.teacherId, 'Teacher');
+    if (typeof body.canEdit !== 'boolean') fail(400, 'Choose whether edit access should be enabled.');
+    await classExists(db, user, classId);
+    const teacher = await queryOne(db.from('school_users').select('id,role,active').eq('id', teacherId).eq('school_id', user.school_id).maybeSingle(), 'permission teacher');
+    if (!teacher || teacher.role !== 'teacher' || !teacher.active) fail(400, 'Choose an active teacher from this school.');
+    const [classAssignment, subjectAssignment] = await Promise.all([
+      queryOne(db.from('teacher_class_assignments').select('id').eq('school_id', user.school_id).eq('class_id', classId).eq('teacher_id', teacherId).maybeSingle(), 'teacher class allocation'),
+      queryOne(db.from('school_subjects').select('id').eq('school_id', user.school_id).eq('class_id', classId).eq('teacher_id', teacherId).limit(1).maybeSingle(), 'teacher subject allocation')
+    ]);
+    if (!classAssignment && !subjectAssignment) fail(400, 'Allocate this teacher to the class or one of its subjects before granting edit access.');
+    const { data, error } = await db.from('teacher_edit_permissions').upsert({ school_id: user.school_id, class_id: classId, teacher_id: teacherId, can_edit: body.canEdit, granted_by: user.id, updated_at: new Date().toISOString() }, { onConflict: 'school_id,class_id,teacher_id' }).select('class_id,teacher_id,can_edit').single();
+    if (error) throw new Error('teacher edit permission update failed');
+    await audit(db, user, body.canEdit ? 'teacher_edit_granted' : 'teacher_edit_revoked', 'class', classId, { teacherId });
+    return json(res, 200, { ok: true, permission: data });
+  }
+  if (action === 'create_parent_account') {
+    requireUser(user, ['principal']);
+    await rateLimit(`parent-account:user:${user.id}`, 20, 3600);
+    const fullName = textField(body.fullName, 'Parent name', 1, 120);
+    const mobile = String(body.mobile || '').replace(/[^0-9]/g, '');
+    if (mobile.length < 7 || mobile.length > 18) fail(400, 'Enter a valid parent mobile number.');
+    if (!Array.isArray(body.studentIds) || body.studentIds.length < 1 || body.studentIds.length > 50) fail(400, 'Choose between 1 and 50 children for this family account.');
+    const studentIds = body.studentIds.map(id => ensureUuid(id, 'Student'));
+    if (new Set(studentIds).size !== studentIds.length) fail(400, 'A child was selected more than once.');
+    const found = await queryRows(db.from('school_users').select('id,active').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).in('id', studentIds).limit(50), 'parent link student validation');
+    if (found.length !== studentIds.length) fail(400, 'Every selected child must be an active student in this school.');
+    const loginId = randomId('ARX-PAR-', 6);
+    const password = randomPassword(20);
+    const hashed = await hashPassword(password);
+    const { data, error } = await db.rpc('principal_create_or_link_parent', { p_school_id: user.school_id, p_principal_id: user.id, p_full_name: fullName, p_mobile: mobile, p_login_id: loginId, p_password_salt: hashed.password_salt, p_password_hash: hashed.password_hash, p_student_ids: studentIds });
+    if (error) {
+      if (error.code === '23505') fail(409, 'A parent account is being created for this number. Refresh and try again.');
+      throw new Error('parent account creation failed');
+    }
+    if (!data || data.ok !== true) fail(400, 'Parent account could not be created. Check the selected students.');
+    await audit(db, user, data.created_new ? 'parent_account_created' : 'parent_children_linked', 'parent_account', data.parent_id, { children: studentIds.length });
+    return json(res, data.created_new ? 201 : 200, { ok: true, parent: { id: data.parent_id, loginId: data.login_id, fullName: data.full_name || fullName, childCount: Number(data.linked_count || studentIds.length) }, credentials: data.created_new ? { loginId: data.login_id, password } : null, existingAccount: !data.created_new, message: data.created_new ? 'Family account created. Save the ID and password; the password is shown only once.' : 'Existing family account found. The selected children are now linked; its password has not changed.' });
+  }
+  if (action === 'principal_delete_student') {
+    requireUser(user, ['principal']);
+    const studentId = ensureUuid(body.studentId, 'Student');
+    if (body.confirmName === undefined) fail(400, 'Confirm the student name before deleting.');
+    const student = await queryOne(db.from('school_users').select('id,full_name,role').eq('id', studentId).eq('school_id', user.school_id).maybeSingle(), 'delete student validation');
+    if (!student || student.role !== 'student') fail(404, 'Student not found.');
+    if (String(body.confirmName).trim() !== student.full_name) fail(400, 'The student name confirmation does not match.');
+    const { data, error } = await db.rpc('principal_delete_student', { p_school_id: user.school_id, p_principal_id: user.id, p_student_id: studentId });
+    if (error || !data || data.ok !== true) throw new Error('Student deletion failed. No change was confirmed.');
+    await audit(db, user, 'student_deleted', 'student', studentId, { studentName: student.full_name });
+    return json(res, 200, { ok: true, message: 'Student and their linked records were permanently deleted.' });
+  }
+  if (action === 'principal_delete_school') {
+    requireUser(user, ['principal']);
+    if (String(body.confirmSchoolCode || '') !== String((await queryOne(db.from('schools').select('school_code').eq('id', user.school_id).single(), 'school deletion confirmation')).school_code)) fail(400, 'Enter the school ID exactly to confirm deletion.');
+    const { data, error } = await db.rpc('principal_delete_school', { p_school_id: user.school_id, p_principal_id: user.id });
+    if (error || !data || data.ok !== true) throw new Error('School deletion failed. No success was confirmed.');
+    return json(res, 200, { ok: true, message: 'School and its data were permanently deleted.' });
+  }
+  if (action === 'bulk_import_attendance') {
+    requireUser(user, ['principal', 'teacher']);
+    await rateLimit(`attendance-import:user:${user.id}`, 30, 3600);
+    const classId = ensureUuid(body.classId, 'Class');
+    const date = dateValue(body.date, 'Attendance date');
+    await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
+    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 1000) fail(400, 'Import between 1 and 1,000 attendance rows.');
+    const roster = await listStudents(db, user, classId);
+    const byKey = new Map(); for (const s of roster) { byKey.set(s.id.toLowerCase(), s); byKey.set(String(s.login_id).toLowerCase(), s); }
+    const seen = new Set(); const allowed = new Set(['present', 'absent', 'late', 'excused']);
+    const rows = body.rows.map((r, i) => {
+      const key = String(r.studentId || r.loginId || '').trim().toLowerCase(); const s = byKey.get(key);
+      if (!s) fail(400, `CSV row ${i + 2}: Student ID does not belong to the selected class.`);
+      if (seen.has(s.id)) fail(400, `CSV row ${i + 2}: Student appears more than once.`); seen.add(s.id);
+      const status = String(r.status || '').trim().toLowerCase(); if (!allowed.has(status)) fail(400, `CSV row ${i + 2}: Status must be Present, Absent, Late, or Excused.`);
+      const remarks = optionalText(r.remarks, 'Attendance remark', 500);
+      return { school_id: user.school_id, class_id: classId, student_id: s.id, attendance_date: date, status, remarks, marked_by: user.id };
+    });
+    const existing = await queryRows(db.from('attendance').select('student_id').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).in('student_id', [...seen]).limit(1000), 'attendance import conflict check');
+    const canEdit = user.role === 'principal' || await teacherCanEditClass(db, user, classId);
+    if (existing.length && !canEdit) fail(403, 'Some students already have attendance for this date. Ask the principal to enable editing before importing corrections.');
+    const result = canEdit ? await db.from('attendance').upsert(rows, { onConflict: 'student_id,attendance_date' }).select('id') : await db.from('attendance').insert(rows).select('id');
+    if (result.error) { if (result.error.code === '23505') fail(409, 'Attendance already exists for one or more students. Refresh the roster and try again.'); throw new Error('attendance import failed'); }
+    await audit(db, user, 'attendance_csv_imported', 'class', classId, { date, count: rows.length });
+    return json(res, 200, { ok: true, imported: result.data?.length || rows.length, message: `${rows.length} attendance rows imported.` });
+  }
+  if (action === 'bulk_import_scores') {
+    requireUser(user, ['principal', 'teacher']);
+    await rateLimit(`marks-import:user:${user.id}`, 30, 3600);
+    const assessmentId = ensureUuid(body.assessmentId, 'Assessment');
+    const assessment = await queryOne(db.from('assessments').select('id,class_id,subject_id,total_marks').eq('id', assessmentId).eq('school_id', user.school_id).maybeSingle(), 'marks import assessment');
+    if (!assessment) fail(404, 'Assessment not found.');
+    if (user.role !== 'principal') {
+      const subjectAssigned = await teacherHasSubjectRole(db, user, assessment.class_id, assessment.subject_id);
+      const classTeacherWithEdit = await teacherHasClassRole(db, user, assessment.class_id) && await teacherCanEditClass(db, user, assessment.class_id);
+      if (!subjectAssigned && !classTeacherWithEdit) fail(403, 'You are not assigned to this subject. Ask the principal to allocate it or grant class edit access.');
+    }
+    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 1000) fail(400, 'Import between 1 and 1,000 marks rows.');
+    const roster = await listStudents(db, user, assessment.class_id);
+    const byKey = new Map(); for (const s of roster) { byKey.set(s.id.toLowerCase(), s); byKey.set(String(s.login_id).toLowerCase(), s); }
+    const seen = new Set(); const rows = body.rows.map((r, i) => {
+      const key = String(r.studentId || r.loginId || '').trim().toLowerCase(); const s = byKey.get(key);
+      if (!s) fail(400, `CSV row ${i + 2}: Student ID does not belong to this assessment class.`);
+      if (seen.has(s.id)) fail(400, `CSV row ${i + 2}: Student appears more than once.`); seen.add(s.id);
+      const marks = numeric(r.obtainedMarks, 'Obtained marks', 0, Number(assessment.total_marks));
+      return { school_id: user.school_id, class_id: assessment.class_id, assessment_id: assessmentId, student_id: s.id, obtained_marks: marks, score_remarks: optionalText(r.remarks, 'Score remark', 500), recorded_by: user.id };
+    });
+    const existing = await queryRows(db.from('assessment_scores').select('student_id').eq('school_id', user.school_id).eq('assessment_id', assessmentId).in('student_id', [...seen]).limit(1000), 'score import conflict check');
+    const canEdit = user.role === 'principal' || await teacherCanEditClass(db, user, assessment.class_id);
+    if (existing.length && !canEdit) fail(403, 'Some marks already exist. Ask the principal to enable editing before importing corrections.');
+    const result = canEdit ? await db.from('assessment_scores').upsert(rows, { onConflict: 'assessment_id,student_id' }).select('id') : await db.from('assessment_scores').insert(rows).select('id');
+    if (result.error) { if (result.error.code === '23505') fail(409, 'Marks already exist for one or more students. Enable editing to import corrections.'); if (result.error.message?.includes('Obtained marks exceed')) fail(400, 'Obtained marks cannot exceed total marks.'); throw new Error('marks import failed'); }
+    await audit(db, user, 'marks_csv_imported', 'assessment', assessmentId, { count: rows.length });
+    return json(res, 200, { ok: true, imported: result.data?.length || rows.length, message: `${rows.length} marks rows imported.` });
+  }
+
   if (action === 'parse_student_roster') {
-    requireUser(user, ['principal','teacher']);
+    requireUser(user, ['principal', 'teacher']);
     await rateLimit(`roster:parse:user:${user.id}`, 12, 3600);
     const fileName = textField(body.fileName, 'Roster file name', 1, 180);
     const encoded = body.fileBase64;
@@ -454,14 +637,8 @@ async function handle(req, res) {
       mobile: rosterHeaderIndex(headers, ['father mobile','father mobile number','fathermobile','parent mobile','mobile','mobile number'])
     };
     if (idx.name < 0 || idx.className < 0) fail(400, 'The roster must include Student Name and Class columns. Download the template for the expected headings.');
-    const allowedClassIds = user.role === 'teacher' ? await accessibleClassIds(db, user) : null;
-    let classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'roster class mapping');
-    if (user.role === 'teacher') {
-      classes = classes.filter(c => allowedClassIds.includes(c.id));
-      if (!classes.length) fail(403, 'You are not assigned to any classes as a class teacher.');
-    } else if (!classes.length) {
-      fail(400, 'Create your school classes before importing students.');
-    }
+    const classes = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'roster class mapping');
+    if (!classes.length) fail(400, 'Create your school classes before importing students.');
     const existingProfiles = await queryRows(db.from('student_profiles').select('class_id,roll_no').eq('school_id', user.school_id).limit(5000), 'roster duplicate check');
     const rollSet = new Set(existingProfiles.filter(x => String(x.roll_no || '').trim()).map(x => `${x.class_id}:${String(x.roll_no).trim().toLowerCase()}`));
     const errors = [], rows = [];
@@ -486,6 +663,7 @@ async function handle(req, res) {
       if (parsedDate.error) rowErrors.push(parsedDate.error);
       if (parsedDate.value && parsedDate.value > new Date().toISOString().slice(0, 10)) rowErrors.push('DOB cannot be in the future.');
       const cls = classMatches[0];
+      if (cls && user.role === 'teacher' && !(await teacherHasClassRole(db, user, cls.id))) rowErrors.push('You can import students only into classes where you are appointed class teacher.');
       if (cls && rollNo) {
         const key = `${cls.id}:${rollNo.toLowerCase()}`;
         if (rollSet.has(key)) rowErrors.push(`Roll No ${rollNo} is already used in ${cls.name}${cls.section ? ` · ${cls.section}` : ''}.`);
@@ -497,22 +675,19 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, totalRows: rawRows.length - 1, rows, errors });
   }
   if (action === 'bulk_import_students') {
-  requireUser(user, ['principal', 'teacher']);
-  await rateLimit(`roster:import:user:${user.id}`, 12, 3600);
-  if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 250) fail(400, 'Import between 1 and 250 students per roster.');
-  const seenRolls = new Set();
-  const prepared = [];
-  const allowedClassIds = user.role === 'teacher' ? await accessibleClassIds(db, user) : null;
-  const classRows = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'bulk roster class list');
-  const classesById = new Map(classRows.map(c => [c.id, c]));
-  for (let i = 0; i < body.rows.length; i++) {
-    const row = body.rows[i] || {};
-    const classId = ensureUuid(row.classId, 'Class');
-    if (user.role === 'teacher' && !allowedClassIds.includes(classId)) {
-      fail(403, 'You can only import students into classes assigned to you.');
-    }
-    const cls = classesById.get(classId);
-    if (!cls) fail(400, 'A class could not be found in this school. No students were imported.');
+    requireUser(user, ['principal', 'teacher']);
+    await rateLimit(`roster:import:user:${user.id}`, 12, 3600);
+    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 250) fail(400, 'Import between 1 and 250 students per roster.');
+    const seenRolls = new Set();
+    const prepared = [];
+    const classRows = await queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).limit(1000), 'bulk roster class list');
+    const classesById = new Map(classRows.map(c => [c.id, c]));
+    for (let i = 0; i < body.rows.length; i++) {
+      const row = body.rows[i] || {};
+      const classId = ensureUuid(row.classId, 'Class');
+      const cls = classesById.get(classId);
+      if (!cls) fail(400, 'A class could not be found in this school. No students were imported.');
+      if (user.role === 'teacher') await assertCanTeachClass(db, user, classId, null, true);
       const fullName = textField(row.fullName, 'Student name', 1, 120);
       const rollNo = optionalText(row.rollNo, 'Roll number', 40) || '';
       const mobile = optionalText(row.mobile, 'Mobile number', 32) || '';
@@ -803,7 +978,7 @@ async function handle(req, res) {
   if (action === 'create_student') {
     requireUser(user, ['principal','teacher']);
     const result=await createStudent(db,user,body);
-    return json(res,201,{ok:true,...result,message:'Student account created. Save these credentials now; the password is shown only once.'});
+    return json(res,201,{ok:true,...result,message:'Student account created. This password stays active until it is changed; save it now because it is shown only once.'});
   }
   if (action === 'list_students') {
     const classId=body.classId?ensureUuid(body.classId,'Class'):null;
@@ -824,12 +999,13 @@ async function handle(req, res) {
     });
     const validProfiles=await queryRows(db.from('student_profiles').select('user_id').eq('school_id',user.school_id).eq('class_id',classId).in('user_id',[...seen]).limit(300),'attendance students validation');
     if(validProfiles.length!==seen.size)fail(400,'Every selected student must belong to this class.');
+    const canEdit = user.role === 'principal' || await teacherCanEditClass(db, user, classId);
     let result;
-    if(user.role==='principal') result=await db.from('attendance').upsert(records,{onConflict:'student_id,attendance_date'}).select('id,student_id,status,attendance_date');
+    if(canEdit) result=await db.from('attendance').upsert(records,{onConflict:'student_id,attendance_date'}).select('id,student_id,status,attendance_date');
     else result=await db.from('attendance').insert(records).select('id,student_id,status,attendance_date');
     if(result.error){if(result.error.code==='23505')fail(409,'Attendance already exists for at least one student on that date. Ask the principal to correct it if needed.');throw new Error('attendance save failed');}
     await audit(db,user,'attendance_recorded','attendance',null,{classId,date:attendanceDate,count:records.length});
-    return json(res,201,{ok:true,saved:result.data?.length||records.length,message:user.role==='teacher'?'Attendance saved. Submitted attendance can be corrected by the principal.':'Attendance saved.'});
+    return json(res,201,{ok:true,saved:result.data?.length||records.length,message:user.role==='teacher'?(canEdit?'Attendance saved.':'Attendance saved. Editing existing entries requires principal permission.'):'Attendance saved.'});
   }
   if (action === 'create_assessment') {
     requireUser(user,['principal','teacher']);
@@ -849,7 +1025,12 @@ async function handle(req, res) {
     const assessmentId=ensureUuid(body.assessmentId,'Assessment');
     const assessment=await queryOne(db.from('assessments').select('id,class_id,subject_id,total_marks').eq('id',assessmentId).eq('school_id',user.school_id).maybeSingle(),'assessment validation');
     if(!assessment)fail(404,'Assessment not found.');
-    await assertCanTeachClass(db,user,assessment.class_id,assessment.subject_id,false,true);
+    if (user.role === 'principal') { /* school-wide access */ }
+    else {
+      const subjectAssigned = await teacherHasSubjectRole(db, user, assessment.class_id, assessment.subject_id);
+      const classTeacherWithEdit = await teacherHasClassRole(db, user, assessment.class_id) && await teacherCanEditClass(db, user, assessment.class_id);
+      if (!subjectAssigned && !classTeacherWithEdit) fail(403, 'You are not assigned to this subject. Ask the principal to allocate it or grant class edit access.');
+    }
     if(!Array.isArray(body.records)||body.records.length<1||body.records.length>250)fail(400,'Enter marks for between 1 and 250 students.');
     const seen=new Set();
     const scoreRows=body.records.map(r=>{
@@ -859,12 +1040,13 @@ async function handle(req, res) {
     });
     const profiles=await queryRows(db.from('student_profiles').select('user_id').eq('school_id',user.school_id).eq('class_id',assessment.class_id).in('user_id',[...seen]).limit(300),'score students validation');
     if(profiles.length!==seen.size)fail(400,'Every student must belong to the assessment class.');
-    const result=user.role==='principal'
+    const canEdit = user.role === 'principal' || await teacherCanEditClass(db, user, assessment.class_id);
+    const result=canEdit
       ? await db.from('assessment_scores').upsert(scoreRows,{onConflict:'assessment_id,student_id'}).select('id,student_id,obtained_marks')
       : await db.from('assessment_scores').insert(scoreRows).select('id,student_id,obtained_marks');
     if(result.error){if(result.error.code==='23505')fail(409,'Marks already exist for at least one student. Ask the principal to correct submitted marks.');if(result.error.message?.includes('Obtained marks exceed'))fail(400,'Obtained marks cannot exceed total marks.');throw new Error('score save failed');}
     await audit(db,user,'scores_recorded','assessment',assessmentId,{count:scoreRows.length,classId:assessment.class_id});
-    return json(res,201,{ok:true,saved:result.data?.length||scoreRows.length,message:user.role==='teacher'?'Marks saved. Submitted marks can be corrected by the principal.':'Marks saved.'});
+    return json(res,201,{ok:true,saved:result.data?.length||scoreRows.length,message:user.role==='teacher'?(canEdit?'Marks saved.':'Marks saved. Editing existing marks requires principal permission.'):'Marks saved.'});
   }
   if (action === 'add_remark') {
     requireUser(user,['principal','teacher']);
@@ -878,6 +1060,86 @@ async function handle(req, res) {
     if(error)throw new Error('remark creation failed'); await audit(db,user,'remark_added','student_remark',data.id,{category,studentId}); return json(res,201,{ok:true,remark:data});
   }
   if (action === 'records') return json(res,200,{ok:true,data:await records(db,user,body)});
+  if (action === 'teacher_update_student') {
+    requireUser(user, ['teacher']);
+    const studentId = ensureUuid(body.studentId, 'Student');
+    const profile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', studentId).maybeSingle(), 'teacher edit student profile');
+    if (!profile) fail(404, 'Student not found.');
+    await assertCanEditClass(db, user, profile.class_id);
+    const fullName = textField(body.fullName, 'Student name', 1, 120), address = optionalText(body.address, 'Address', 500) || '', mobile = optionalText(body.mobile, 'Mobile number', 32) || '', house = optionalText(body.house, 'House', 60) || '', dateOfBirth = dateValue(body.dateOfBirth, 'Date of birth', true);
+    if (dateOfBirth && dateOfBirth > new Date().toISOString().slice(0, 10)) fail(400, 'Date of birth cannot be in the future.');
+    const { data, error } = await db.rpc('principal_update_student', { p_school_id: user.school_id, p_student_id: studentId, p_full_name: fullName, p_address: address, p_mobile: mobile, p_house: house, p_date_of_birth: dateOfBirth });
+    if (error || !data?.ok) throw new Error('Student details could not be updated.');
+    await audit(db, user, 'student_updated_by_teacher', 'student', studentId, {});
+    return json(res, 200, { ok: true, message: 'Student details updated.' });
+  }
+  if (action === 'teacher_update_attendance') {
+    requireUser(user, ['teacher']);
+    const attendanceId = ensureUuid(body.attendanceId, 'Attendance record');
+    const old = await queryOne(db.from('attendance').select('id,class_id').eq('school_id', user.school_id).eq('id', attendanceId).maybeSingle(), 'teacher attendance update lookup');
+    if (!old) fail(404, 'Attendance record not found.');
+    await assertCanEditClass(db, user, old.class_id);
+    const patch = {};
+    if (body.status !== undefined) { if (!['present','absent','late','excused'].includes(body.status)) fail(400, 'Choose a valid attendance status.'); patch.status = body.status; }
+    if (body.remarks !== undefined) patch.remarks = optionalText(body.remarks, 'Attendance remark', 500);
+    if (!Object.keys(patch).length) fail(400, 'Provide a field to update.');
+    const { data, error } = await db.from('attendance').update(patch).eq('school_id', user.school_id).eq('id', attendanceId).select('id,status,remarks').maybeSingle();
+    if (error) throw new Error('Attendance update failed.'); if (!data) fail(404, 'Attendance record not found.');
+    await audit(db, user, 'attendance_updated_by_teacher', 'attendance', attendanceId, {});
+    return json(res, 200, { ok: true, attendance: data });
+  }
+  if (action === 'teacher_update_score') {
+    requireUser(user, ['teacher']);
+    const scoreId = ensureUuid(body.scoreId, 'Score record');
+    const old = await queryOne(db.from('assessment_scores').select('id,class_id,assessment_id').eq('school_id', user.school_id).eq('id', scoreId).maybeSingle(), 'teacher score update lookup');
+    if (!old) fail(404, 'Score record not found.');
+    const a = await queryOne(db.from('assessments').select('subject_id,total_marks').eq('id', old.assessment_id).eq('school_id', user.school_id).single(), 'teacher score assessment');
+    await assertCanEditClass(db, user, old.class_id, a.subject_id);
+    const patch = {};
+    if (body.obtainedMarks !== undefined) patch.obtained_marks = numeric(body.obtainedMarks, 'Obtained marks', 0, Number(a.total_marks));
+    if (body.remarks !== undefined) patch.score_remarks = optionalText(body.remarks, 'Score remark', 500);
+    if (!Object.keys(patch).length) fail(400, 'Provide a field to update.');
+    const { data, error } = await db.from('assessment_scores').update(patch).eq('school_id', user.school_id).eq('id', scoreId).select('id,obtained_marks,score_remarks').maybeSingle();
+    if (error) throw new Error('Score update failed.'); if (!data) fail(404, 'Score record not found.');
+    await audit(db, user, 'score_updated_by_teacher', 'assessment_score', scoreId, {});
+    return json(res, 200, { ok: true, score: data });
+  }
+  if (action === 'teacher_update_assessment') {
+    requireUser(user, ['teacher']);
+    const assessmentId = ensureUuid(body.assessmentId, 'Assessment');
+    const old = await queryOne(db.from('assessments').select('id,class_id,subject_id,total_marks').eq('school_id', user.school_id).eq('id', assessmentId).maybeSingle(), 'teacher assessment update lookup');
+    if (!old) fail(404, 'Assessment not found.');
+    await assertCanEditClass(db, user, old.class_id, old.subject_id);
+    const patch = {};
+    if (body.name !== undefined) patch.name = textField(body.name, 'Assessment name', 1, 120);
+    if (body.date !== undefined) patch.assessment_date = dateValue(body.date, 'Assessment date');
+    if (body.totalMarks !== undefined) {
+      const total = numeric(body.totalMarks, 'Total marks', 0.01, 1000000);
+      const conflicting = await queryRows(db.from('assessment_scores').select('obtained_marks').eq('school_id', user.school_id).eq('assessment_id', assessmentId).limit(2000), 'teacher assessment mark guard');
+      if (conflicting.some(x => Number(x.obtained_marks) > total)) fail(409, 'Total marks cannot be lower than an existing score.');
+      patch.total_marks = total;
+    }
+    if (!Object.keys(patch).length) fail(400, 'Provide a field to update.');
+    const { data, error } = await db.from('assessments').update(patch).eq('school_id', user.school_id).eq('id', assessmentId).select('id,name,assessment_date,total_marks').maybeSingle();
+    if (error) throw new Error('Assessment update failed.'); if (!data) fail(404, 'Assessment not found.');
+    await audit(db, user, 'assessment_updated_by_teacher', 'assessment', assessmentId, {});
+    return json(res, 200, { ok: true, assessment: data });
+  }
+  if (action === 'teacher_update_remark') {
+    requireUser(user, ['teacher']);
+    const remarkId = ensureUuid(body.remarkId, 'Remark');
+    const old = await queryOne(db.from('student_remarks').select('id,class_id,student_id').eq('school_id', user.school_id).eq('id', remarkId).maybeSingle(), 'teacher remark update lookup');
+    if (!old) fail(404, 'Remark not found.');
+    await assertCanEditClass(db, user, old.class_id);
+    const patch = {};
+    if (body.note !== undefined) patch.note = textField(body.note, 'Remark', 1, 2000);
+    if (body.category !== undefined) { if (!['overall','strength','weakness','test','exam'].includes(body.category)) fail(400, 'Choose a valid remark type.'); patch.category = body.category; }
+    if (!Object.keys(patch).length) fail(400, 'Provide a field to update.');
+    const { data, error } = await db.from('student_remarks').update(patch).eq('school_id', user.school_id).eq('id', remarkId).select('id,note,category').maybeSingle();
+    if (error) throw new Error('Remark update failed.'); if (!data) fail(404, 'Remark not found.');
+    await audit(db, user, 'remark_updated_by_teacher', 'student_remark', remarkId, {});
+    return json(res, 200, { ok: true, remark: data });
+  }
   if (action === 'principal_update_student') {
     requireUser(user,['principal']);
     const studentId=ensureUuid(body.studentId,'Student');
