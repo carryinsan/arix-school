@@ -1,3 +1,11 @@
 
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f7fb"><title>Teacher workspace · ArixSchool</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/client.js"></script><script defer src="/assets/teacher.js"></script></head><body><div id="app"><div class="auth-wrap"><div class="card auth-card"><div class="brand"><span class="brand-mark">A</span><span>ArixSchool<small>School workspace</small></span></div><p style="margin-top:25px">Opening your secure workspace…</p></div></div></div>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f7fb"><title>Teacher desk · ArixSchool</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/client.js"></script><script defer src="/assets/teacher.js"></script></head><body><div id="app" data-ready="0"><div class="auth-wrap"><div class="card auth-card"><div class="brand"><span class="brand-mark">A</span><span>ArixSchool<small>Teacher workspace</small></span></div><p style="margin-top:25px">Opening your secure workspace…</p></div></div></div>
+<script>
+  // A defensive escape hatch: never leave the initial loading card frozen if a script asset fails.
+  window.setTimeout(function () {
+    var app = document.getElementById('app');
+    if (!app || app.dataset.ready === '1') return;
+    app.innerHTML = '<main class="auth-wrap"><section class="card auth-card"><div class="brand"><span class="brand-mark">A</span><span>ArixSchool<small>Teacher workspace</small></span></div><h1 style="margin-top:24px">Workspace taking longer than expected</h1><p>The page could not finish opening. Your records have not been changed by this screen.</p><div class="form-actions"><button class="btn" onclick="location.reload()">Try again</button><a class="btn secondary" href="/school.html">Choose workspace</a></div><p class="small muted" style="margin-top:15px">If this continues, refresh the deployment and check that /assets/client.js and /assets/teacher.js are reachable.</p></section></main>';
+  }, 9000);
+</script>
 </body></html>
