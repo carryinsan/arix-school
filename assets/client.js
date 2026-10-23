@@ -88,6 +88,127 @@
     document.getElementById('credential-word').onclick = () => downloadWord('arixschool-student-credentials.doc', title, docBody);
     document.getElementById('credential-close').onclick = closeModal;
   }
-  async function signOut(){try{await auth('logout',{})}catch{}location.href='/school.html'}
-  window.Arix={api,auth,toast,esc,initials,dateDisplay,today,percent,schoolLabel,setBusy,modal,closeModal,credentialModal,credentialExportModal,printHtml,downloadWord,empty,lineChart,barChart,downloadCsv,navShell,signOut};
+  async function signOut(){
+  if (window.AndroidBridge && typeof window.AndroidBridge.onUserLogout === 'function') {
+    try { window.AndroidBridge.onUserLogout(); } catch {}
+  }
+  try{await auth('logout',{})}catch{}
+  location.href='/school.html';
+}
+
+let notifPoller = null;
+async function initNotifications(role) {
+  if (!['parent', 'student'].includes(role)) return;
+
+  // 1. Register Service Worker for Web Notifications
+  if ('serviceWorker' in navigator) {
+    try { await navigator.serviceWorker.register('/sw.js'); } catch {}
+  }
+
+  // 2. Ask Permission on Android APK Bridge (if running inside APK)
+  if (window.AndroidBridge && typeof window.AndroidBridge.requestNotificationPermission === 'function') {
+    try { window.AndroidBridge.requestNotificationPermission(role); } catch {}
+  }
+
+  // 3. Ask Permission on Web Browser (if not already granted)
+  if ('Notification' in window && Notification.permission === 'default') {
+    renderPermissionBanner(role);
+  }
+
+  // 4. Start real-time polling for active tabs
+  if (notifPoller) clearInterval(notifPoller);
+  await pollNotificationsNow(true); // Initial baseline sync
+  notifPoller = setInterval(() => pollNotificationsNow(false), 12000);
+}
+
+function renderPermissionBanner(role) {
+  if (document.getElementById('arix-notif-banner')) return;
+  const banner = document.createElement('div');
+  banner.id = 'arix-notif-banner';
+  banner.className = 'notice';
+  banner.style.cssText = 'position:fixed;bottom:18px;left:18px;right:18px;max-width:460px;z-index:9998;display:flex;align-items:center;justify-content:space-between;gap:12px;box-shadow:0 14px 34px rgba(20,32,51,0.18);background:#fff;border:2px solid #315cf5;';
+  banner.innerHTML = `
+    <div>
+      <strong style="display:block;color:#142033;font-size:13px">Enable Instant Attendance Alerts</strong>
+      <span class="small muted">Get notified immediately when ${role === 'parent' ? "your child's" : 'your'} attendance is marked.</span>
+    </div>
+    <button type="button" class="btn small-btn" id="arix-enable-notif-btn">Allow</button>
+  `;
+  document.body.appendChild(banner);
+  document.getElementById('arix-enable-notif-btn').onclick = async () => {
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        toast('Attendance notifications enabled!', 'success');
+        banner.remove();
+      } else {
+        toast('Please allow notifications in your browser settings.', 'error');
+      }
+    } catch {}
+  };
+}
+
+async function pollNotificationsNow(isInitialSync) {
+  try {
+    const seenKey = 'arix_seen_att_ids_v1';
+    let seen = [];
+    try { seen = JSON.parse(localStorage.getItem(seenKey) || '[]'); } catch { seen = []; }
+    const seenSet = new Set(seen);
+
+    const res = await api('check_notifications', { markRead: true });
+    const items = [];
+
+    for (const n of (res.notifications || [])) {
+      items.push({ key: 'db-' + n.id, title: n.title, body: n.body });
+    }
+    for (const a of (res.liveAttendance || [])) {
+      items.push({ key: a.id, title: a.title, body: a.body });
+    }
+
+    let updated = false;
+    for (const item of items) {
+      if (!seenSet.has(item.key)) {
+        seenSet.add(item.key);
+        updated = true;
+        // Fire alert if it's a new record or arrived today
+        if (!isInitialSync) {
+          triggerDeviceNotification(item.title, item.body, item.key);
+        }
+      }
+    }
+
+    if (updated) {
+      localStorage.setItem(seenKey, JSON.stringify([...seenSet].slice(-200)));
+    }
+  } catch {}
+}
+
+async function triggerDeviceNotification(title, body, tag) {
+  // Show in-app toast
+  toast(`${title}: ${body}`, 'success');
+
+  // If inside Android APK, trigger Native Android Notification Channel
+  if (window.AndroidBridge && typeof window.AndroidBridge.showNativeNotification === 'function') {
+    try {
+      window.AndroidBridge.showNativeNotification(title, body, tag);
+      return;
+    } catch {}
+  }
+
+  // Otherwise, trigger Web Browser Notification
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && reg.active) {
+          reg.active.postMessage({ type: 'SHOW_NOTIFICATION', payload: { title, body, tag } });
+          return;
+        }
+      }
+      new Notification(title, { body, tag });
+    } catch {}
+  }
+}
+
+window.Arix={api,auth,toast,esc,initials,dateDisplay,today,percent,schoolLabel,setBusy,modal,closeModal,credentialModal,credentialExportModal,printHtml,downloadWord,empty,lineChart,barChart,downloadCsv,navShell,signOut,initNotifications};
 })();
