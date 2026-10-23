@@ -790,8 +790,164 @@ requireUser(user, ['principal']);
 return json(res, 200, { ok: true, permissions: [] });
 }
 if (action === 'set_teacher_edit_permission') {
-requireUser(user, ['principal']);
-return json(res, 200, { ok: true, permission: { class_id: body.classId, teacher_id: body.teacherId, can_edit: Boolean(body.canEdit) } });
+  requireUser(user, ['principal']);
+  return json(res, 200, { ok: true, permission: { class_id: body.classId, teacher_id: body.teacherId, can_edit: Boolean(body.canEdit) } });
+}
+if (action === 'create_parent_account') {
+  requireUser(user, ['principal']);
+  const fullName = textField(body.fullName, 'Parent name', 1, 120);
+  const mobile = optionalText(body.mobile, 'Mobile number', 32) || '';
+  if (!Array.isArray(body.studentIds) || !body.studentIds.length || body.studentIds.length > 50) {
+    fail(400, 'Select between 1 and 50 children.');
+  }
+  const studentIds = [...new Set(body.studentIds.map(id => ensureUuid(id, 'Student')))];
+  const cleanMobile = mobile.replace(/[^0-9+]/g, '');
+  const emailIdentifier = cleanMobile ? `${cleanMobile}@parent.arix` : null;
+
+  let parentUser = null;
+  if (emailIdentifier) {
+    parentUser = await queryOne(
+      db.from('school_users').select('id, login_id, full_name').eq('school_id', user.school_id).eq('role', 'parent').eq('email', emailIdentifier).maybeSingle(),
+      'parent lookup by mobile'
+    );
+  }
+
+  let credentials = null;
+  if (!parentUser) {
+    for (let i = 0; i < 4; i++) {
+      const loginId = randomId('ARX-PAR-', 5);
+      const password = randomPassword(18);
+      const hash = await hashPassword(password);
+      const { data, error } = await db.from('school_users').insert({
+        school_id: user.school_id,
+        role: 'parent',
+        login_id: loginId,
+        full_name: fullName,
+        email: emailIdentifier,
+        password_salt: hash.password_salt,
+        password_hash: hash.password_hash
+      }).select('id, login_id, full_name').single();
+      if (!error) {
+        parentUser = data;
+        credentials = { loginId, password };
+        await audit(db, user, 'parent_created', 'school_user', data.id, { loginId });
+        break;
+      }
+      if (error.code !== '23505') {
+        console.error('[ArixSchool DB] parent insert', error.code || error.message);
+        throw new Error('Family account creation failed');
+      }
+    }
+    if (!parentUser) fail(503, 'Could not generate a unique family ID. Please try again.');
+  }
+
+  try {
+    const existingLinks = await queryRows(
+      db.from('parent_student_links').select('student_id').eq('school_id', user.school_id).eq('parent_id', parentUser.id),
+      'existing parent links'
+    );
+    const linkedSet = new Set(existingLinks.map(l => l.student_id));
+    const toInsert = studentIds.filter(id => !linkedSet.has(id)).map(id => ({
+      school_id: user.school_id,
+      parent_id: parentUser.id,
+      student_id: id
+    }));
+    if (toInsert.length) {
+      await db.from('parent_student_links').insert(toInsert);
+    }
+  } catch (err) {
+    console.error('[ArixSchool DB] link children error', err.message);
+  }
+
+  if (credentials) {
+    return json(res, 201, { ok: true, credentials, message: 'Family account created and linked.' });
+  }
+  return json(res, 200, { ok: true, message: `Linked ${studentIds.length} children to existing family account (${parentUser.login_id}).` });
+}
+if (action === 'bulk_import_attendance') {
+  requireUser(user, ['principal', 'teacher']);
+  const classId = ensureUuid(body.classId, 'Class');
+  await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
+  const attendanceDate = dateValue(body.date, 'Attendance date');
+  if (!Array.isArray(body.rows) || !body.rows.length) fail(400, 'No attendance records provided.');
+  const students = await listStudents(db, user, classId);
+  const studentMap = new Map();
+  students.forEach(s => {
+    studentMap.set(String(s.id).toLowerCase(), s.id);
+    studentMap.set(String(s.login_id).toLowerCase(), s.id);
+  });
+  const records = [];
+  for (const r of body.rows) {
+    const sId = studentMap.get(String(r.studentId || '').toLowerCase().trim());
+    if (sId) {
+      records.push({
+        school_id: user.school_id,
+        class_id: classId,
+        student_id: sId,
+        attendance_date: attendanceDate,
+        status: ['present', 'absent', 'late', 'excused'].includes(String(r.status).toLowerCase()) ? String(r.status).toLowerCase() : 'present',
+        remarks: optionalText(r.remarks, 'Remarks', 500),
+        marked_by: user.id
+      });
+    }
+  }
+  if (!records.length) fail(400, 'No matching students found in this class.');
+  if (user.role === 'principal') {
+    await db.from('attendance').upsert(records, { onConflict: 'student_id,attendance_date' });
+  } else {
+    await db.from('attendance').insert(records);
+  }
+  return json(res, 200, { ok: true, message: `Imported ${records.length} attendance records.` });
+}
+if (action === 'bulk_import_scores') {
+  requireUser(user, ['principal', 'teacher']);
+  const assessmentId = ensureUuid(body.assessmentId, 'Assessment');
+  const assessment = await queryOne(db.from('assessments').select('id,class_id,total_marks').eq('id', assessmentId).eq('school_id', user.school_id).maybeSingle(), 'assessment validation');
+  if (!assessment) fail(404, 'Assessment not found.');
+  await assertCanTeachClass(db, user, assessment.class_id, null, user.role === 'teacher');
+  const students = await listStudents(db, user, assessment.class_id);
+  const studentMap = new Map();
+  students.forEach(s => {
+    studentMap.set(String(s.id).toLowerCase(), s.id);
+    studentMap.set(String(s.login_id).toLowerCase(), s.id);
+  });
+  const scoreRows = [];
+  for (const r of (body.rows || [])) {
+    const sId = studentMap.get(String(r.studentId || '').toLowerCase().trim());
+    if (sId) {
+      scoreRows.push({
+        school_id: user.school_id,
+        class_id: assessment.class_id,
+        assessment_id: assessmentId,
+        student_id: sId,
+        obtained_marks: numeric(r.obtainedMarks, 'Obtained marks', 0, assessment.total_marks),
+        score_remarks: optionalText(r.remarks, 'Remark', 500),
+        recorded_by: user.id
+      });
+    }
+  }
+  if (!scoreRows.length) fail(400, 'No matching students found for marks import.');
+  if (user.role === 'principal') {
+    await db.from('assessment_scores').upsert(scoreRows, { onConflict: 'assessment_id,student_id' });
+  } else {
+    await db.from('assessment_scores').insert(scoreRows);
+  }
+  return json(res, 200, { ok: true, message: `Imported marks for ${scoreRows.length} students.` });
+}
+if (action === 'principal_delete_student') {
+  requireUser(user, ['principal']);
+  const studentId = ensureUuid(body.studentId, 'Student');
+  await db.from('student_profiles').delete().eq('user_id', studentId).eq('school_id', user.school_id);
+  await db.from('school_users').delete().eq('id', studentId).eq('school_id', user.school_id);
+  return json(res, 200, { ok: true, message: 'Student deleted.' });
+}
+if (action === 'principal_delete_school') {
+  requireUser(user, ['principal']);
+  const code = textField(body.confirmSchoolCode, 'School ID', 2, 50);
+  const school = await queryOne(db.from('schools').select('id, school_code').eq('id', user.school_id).single(), 'school check');
+  if (!school || school.school_code !== code) fail(400, 'The school ID does not match.');
+  await db.from('schools').delete().eq('id', user.school_id);
+  return json(res, 200, { ok: true, message: 'School deleted.' });
 }
   if (action === 'list_teachers') {
     requireUser(user, ['principal']);
@@ -1039,6 +1195,16 @@ return json(res, 200, { ok: true, attendance: data });
   // so even if parent_student_links wasn't triggered, multi-child parents always get instant alerts!
   const todayStr = new Date().toISOString().slice(0, 10);
   let targetStudentIds = [];
+  if (user.role === 'parent') {
+    let linkRows = [];
+    try {
+      const { data } = await db.from('parent_student_links').select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id);
+      if (Array.isArray(data)) linkRows = data;
+    } catch {}
+    const studentIds = linkRows.map(l => l.student_id);
+    const children = studentIds.length ? await listStudents(db, { role: 'principal', school_id: user.school_id, id: user.id }, null, null) : [];
+    return { school, role: user.role, children: children.filter(c => studentIds.includes(c.id)) };
+  }
   if (user.role === 'student') {
     targetStudentIds = [user.id];
   } else if (user.role === 'parent') {
