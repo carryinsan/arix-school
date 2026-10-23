@@ -63,7 +63,7 @@ async function handle(req, res) {
     const password = body.password;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
     if (!strongPassword(password)) fail(400, 'Use 14–128 characters with uppercase, lowercase, a number, and a symbol; avoid spaces.');
-    await rateLimit(`auth:request-code:email:${email}`, 3, 3600);
+    await rateLimit(`auth:request-code:email:${String(email).trim().toLowerCase()}`, 3, 3600);
     const { data: existing, error: existingError } = await db.from('school_users').select('id').eq('role', 'principal').eq('email', email).maybeSingle();
     if (existingError) throw new Error('principal email lookup failed');
     if (existing) fail(409, 'This email already has a principal account. Sign in instead; account recovery is not enabled.');
@@ -139,7 +139,7 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name } });
   }
   if (action === 'me') {
-  const user = await getSessionUser(req, db, res);
+    const user = await getSessionUser(req, db);
     if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
     const [{ data: school, error: schoolError }, { data: profile, error: profileError }] = await Promise.all([
       db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).single(),
@@ -160,4 +160,3 @@ module.exports = async function authHandler(req, res) {
   try { return await handle(req, res); }
   catch (error) { return sendError(res, error); }
 };
-
