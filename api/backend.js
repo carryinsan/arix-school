@@ -777,7 +777,14 @@ async function handle(req, res) {
     }});
   }
   if (action === 'dashboard') return json(res, 200, { ok: true, data: await dashboard(db, user) });
-  if (action === 'list_classes') return json(res, 200, { ok: true, classes: await listClasses(db, user) });
+if (action === 'workspace_bootstrap') {
+  const [classes, students] = await Promise.all([
+    listClasses(db, user),
+    listStudents(db, user)
+  ]);
+  return json(res, 200, { ok: true, classes, students, editPermissions: [] });
+}
+if (action === 'list_classes') return json(res, 200, { ok: true, classes: await listClasses (db, user) });
   if (action === 'list_teachers') {
     requireUser(user, ['principal']);
     const teachers = await queryRows(db.from('school_users').select('id,login_id,full_name,active,created_at').eq('school_id', user.school_id).eq('role', 'teacher').order('full_name').limit(1000), 'teacher list');
