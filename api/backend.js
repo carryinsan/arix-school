@@ -424,6 +424,79 @@ async function records(db, user, body) {
     students
   };
 }
+async function createAttendanceNotifications(db, schoolId, classId, attendanceDate, records) {
+  try {
+    if (!Array.isArray(records) || !records.length) return;
+    const studentIds = [...new Set(records.map(r => r.student_id || r.studentId).filter(Boolean))];
+    if (!studentIds.length) return;
+
+    const [cls, students, profiles] = await Promise.all([
+      queryOne(db.from('school_classes').select('id,name,section').eq('id', classId).eq('school_id', schoolId).maybeSingle(), 'notif class lookup'),
+      queryRows(db.from('school_users').select('id,full_name').eq('school_id', schoolId).in('id', studentIds).limit(500), 'notif student names'),
+      queryRows(db.from('student_profiles').select('user_id,mobile').eq('school_id', schoolId).in('user_id', studentIds).limit(500), 'notif student profiles')
+    ]);
+
+    const classLabel = cls ? `${cls.name}${cls.section ? ' ' + cls.section : ''}` : 'Class';
+    const studentById = new Map(students.map(s => [s.id, s.full_name]));
+    const mobileByStudent = new Map(profiles.map(p => [p.user_id, String(p.mobile || '').trim()]));
+
+    // Look up linked parents via parent_student_links table (if present) or matching mobile numbers
+    let parentLinks = [];
+    try {
+      const { data: linkRows } = await db.from('parent_student_links').select('parent_id,student_id').eq('school_id', schoolId).in('student_id', studentIds);
+      if (Array.isArray(linkRows)) parentLinks = linkRows;
+    } catch {}
+
+    const parentsByStudent = new Map();
+    for (const link of parentLinks) {
+      const list = parentsByStudent.get(link.student_id) || [];
+      if (!list.includes(link.parent_id)) list.push(link.parent_id);
+      parentsByStudent.set(link.student_id, list);
+    }
+
+    const notificationsToInsert = [];
+
+    for (const r of records) {
+      const stuId = r.student_id || r.studentId;
+      const status = String(r.status || 'present').toLowerCase();
+      const studentName = studentById.get(stuId) || 'Student';
+      const statusWord = status === 'present' ? 'present' : status === 'absent' ? 'absent' : status === 'late' ? 'late' : 'excused';
+
+      // 1. Notification for the Student account
+      notificationsToInsert.push({
+        school_id: schoolId,
+        user_id: stuId,
+        student_id: stuId,
+        title: `Attendance Marked: ${statusWord.toUpperCase()}`,
+        body: `You were marked ${statusWord} today in school (${studentName} - ${classLabel}).`,
+        attendance_date: attendanceDate,
+        status: statusWord,
+        is_read: false
+      });
+
+      // 2. Notification for every linked Parent account (includes Child Name & Class for multi-child clarity)
+      const linkedParents = parentsByStudent.get(stuId) || [];
+      for (const parentId of linkedParents) {
+        notificationsToInsert.push({
+          school_id: schoolId,
+          user_id: parentId,
+          student_id: stuId,
+          title: `Attendance Update: ${studentName} (${classLabel})`,
+          body: `Your child ${studentName} (${classLabel}) is ${statusWord} today in school.`,
+          attendance_date: attendanceDate,
+          status: statusWord,
+          is_read: false
+        });
+      }
+    }
+
+    if (notificationsToInsert.length) {
+      await db.from('user_notifications').insert(notificationsToInsert);
+    }
+  } catch (err) {
+    console.error('[ArixSchool Notifications] Failed to dispatch:', err.message);
+  }
+}
 async function handle(req, res) {
   assertPost(req); assertOrigin(req); assertSecrets();
   const body = await parseBody(req); const action = String(body.action || '');
@@ -821,7 +894,8 @@ async function handle(req, res) {
     if(user.role==='principal') result=await db.from('attendance').upsert(records,{onConflict:'student_id,attendance_date'}).select('id,student_id,status,attendance_date');
     else result=await db.from('attendance').insert(records).select('id,student_id,status,attendance_date');
     if(result.error){if(result.error.code==='23505')fail(409,'Attendance already exists for at least one student on that date. Ask the principal to correct it if needed.');throw new Error('attendance save failed');}
-    await audit(db,user,'attendance_recorded','attendance',null,{classId,date:attendanceDate,count:records.length});
+    await audit(db, user, 'attendance_recorded', 'attendance', null, { classId, date: attendanceDate, count: records.length });
+    await createAttendanceNotifications(db, user.school_id, classId, attendanceDate, records);
     return json(res,201,{ok:true,saved:result.data?.length||records.length,message:user.role==='teacher'?'Attendance saved. Submitted attendance can be corrected by the principal.':'Attendance saved.'});
   }
   if (action === 'create_assessment') {
@@ -885,8 +959,14 @@ async function handle(req, res) {
     const patch={}; if(body.status!==undefined){if(!['present','absent','late','excused'].includes(body.status))fail(400,'Choose a valid attendance status.');patch.status=body.status;}
     if(body.remarks!==undefined)patch.remarks=optionalText(body.remarks,'Attendance remark',500);
     if(!Object.keys(patch).length)fail(400,'Provide a field to update.');
-    const {data,error}=await db.from('attendance').update(patch).eq('id',attendanceId).eq('school_id',user.school_id).select('id,status,remarks').maybeSingle();
-    if(error)throw new Error('attendance update failed');if(!data)fail(404,'Attendance record not found.');await audit(db,user,'attendance_updated','attendance',attendanceId,{});return json(res,200,{ok:true,attendance:data});
+    const { data, error } = await db.from('attendance').update(patch).eq('id', attendanceId).eq('school_id', user.school_id).select('id,student_id,class_id,attendance_date,status,remarks').maybeSingle();
+if (error) throw new Error('attendance update failed');
+if (!data) fail(404, 'Attendance record not found.');
+await audit(db, user, 'attendance_updated', 'attendance', attendanceId, {});
+if (patch.status) {
+  await createAttendanceNotifications(db, user.school_id, data.class_id, data.attendance_date, [data]);
+}
+return json(res, 200, { ok: true, attendance: data });
   }
   if (action === 'principal_update_score') {
     requireUser(user,['principal']); const scoreId=ensureUuid(body.scoreId,'Score record');
@@ -911,6 +991,84 @@ async function handle(req, res) {
     if(!body.active)await db.from('login_sessions').delete().eq('user_id',targetId);
     await audit(db,user,body.active?'user_activated':'user_deactivated','school_user',targetId,{});return json(res,200,{ok:true,user:data});
   }
+  if (action === 'check_notifications') {
+  requireUser(user, ['parent', 'student']);
+  const since = body.since ? String(body.since) : null;
+
+  // 1. Fetch unread notifications from user_notifications table
+  let notifQuery = db.from('user_notifications')
+    .select('id,student_id,title,body,attendance_date,status,is_read,created_at')
+    .eq('school_id', user.school_id)
+    .eq('user_id', user.id)
+    .eq('is_read', false)
+    .order('created_at', { ascending: false })
+    .limit(25);
+
+  if (since) notifQuery = notifQuery.gt('created_at', since);
+
+  let unread = [];
+  try {
+    const { data } = await notifQuery;
+    if (Array.isArray(data)) unread = data;
+  } catch {}
+
+  // Mark delivered notifications as read if markRead is true
+  if (unread.length && body.markRead !== false) {
+    const ids = unread.map(n => n.id);
+    try {
+      await db.from('user_notifications').update({ is_read: true }).in('id', ids).eq('user_id', user.id);
+    } catch {}
+  }
+
+  // 2. Fallback: Also return today's live attendance for all linked children (or self if student)
+  // so even if parent_student_links wasn't triggered, multi-child parents always get instant alerts!
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let targetStudentIds = [];
+  if (user.role === 'student') {
+    targetStudentIds = [user.id];
+  } else if (user.role === 'parent') {
+    try {
+      const { data: links } = await db.from('parent_student_links').select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id);
+      if (Array.isArray(links)) targetStudentIds = links.map(l => l.student_id);
+    } catch {}
+  }
+
+  let liveAttendance = [];
+  if (targetStudentIds.length) {
+    const [attRows, stuRows, profRows, clsRows] = await Promise.all([
+      queryRows(db.from('attendance').select('id,student_id,class_id,attendance_date,status,created_at').eq('school_id', user.school_id).in('student_id', targetStudentIds).order('created_at', { ascending: false }).limit(20), 'live att poll'),
+      queryRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).in('id', targetStudentIds), 'live stu names'),
+      queryRows(db.from('student_profiles').select('user_id,class_id').eq('school_id', user.school_id).in('user_id', targetStudentIds), 'live stu prof'),
+      queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id), 'live cls names')
+    ]);
+
+    const nameMap = new Map(stuRows.map(s => [s.id, s.full_name]));
+    const clsMap = new Map(clsRows.map(c => [c.id, `${c.name}${c.section ? ' ' + c.section : ''}`]));
+
+    liveAttendance = attRows.map(a => {
+      const childName = nameMap.get(a.student_id) || 'Student';
+      const className = clsMap.get(a.class_id) || 'Class';
+      const st = String(a.status || 'present').toLowerCase();
+      return {
+        id: `att-${a.id}-${a.status}`,
+        studentId: a.student_id,
+        studentName: childName,
+        className,
+        date: a.attendance_date,
+        status: st,
+        createdAt: a.created_at,
+        title: user.role === 'parent'
+          ? `Attendance: ${childName} (${className})`
+          : `Attendance Marked: ${st.toUpperCase()}`,
+        body: user.role === 'parent'
+          ? `Your child ${childName} (${className}) is ${st} today in school.`
+          : `Your attendance is marked ${st} today in school (${childName} - ${className}).`
+      };
+    });
+  }
+
+  return json(res, 200, { ok: true, notifications: unread, liveAttendance, serverTime: new Date().toISOString() });
+}
   fail(400, 'Unknown school action.');
 }
 module.exports = async function backendHandler(req, res) {
