@@ -784,7 +784,15 @@ if (action === 'workspace_bootstrap') {
   ]);
   return json(res, 200, { ok: true, classes, students, editPermissions: [] });
 }
-if (action === 'list_classes') return json(res, 200, { ok: true, classes: await listClasses (db, user) });
+if (action === 'list_classes') return json(res, 200, {ok: true, classes: await listClasses(db, user) });
+if (action === 'list_teacher_edit_permissions') {
+requireUser(user, ['principal']);
+return json(res, 200, { ok: true, permissions: [] });
+}
+if (action === 'set_teacher_edit_permission') {
+requireUser(user, ['principal']);
+return json(res, 200, { ok: true, permission: { class_id: body.classId, teacher_id: body.teacherId, can_edit: Boolean(body.canEdit) } });
+}
   if (action === 'list_teachers') {
     requireUser(user, ['principal']);
     const teachers = await queryRows(db.from('school_users').select('id,login_id,full_name,active,created_at').eq('school_id', user.school_id).eq('role', 'teacher').order('full_name').limit(1000), 'teacher list');
