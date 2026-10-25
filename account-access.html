@@ -1,0 +1,61 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f5f7fb"><meta name="description" content="Secure email OTP sign-in and principal password recovery for ArixSchool.">
+  <title>Secure account access · ArixSchool</title>
+  <link rel="stylesheet" href="/assets/style.css"><link rel="stylesheet" href="/assets/modules.css"><link rel="stylesheet" href="/assets/access.css">
+  <script defer src="/assets/access.js"></script>
+</head>
+<body class="module-body access-body">
+  <header class="module-topbar"><a class="module-brand" href="/school.html"><span class="module-brand-mark">A</span><span>ArixSchool<small>Secure account access</small></span></a><a class="module-btn secondary small" href="/school.html">Choose workspace</a></header>
+  <main class="access-layout">
+    <section class="access-card">
+      <div class="module-eyebrow">IDENTITY & ACCESS</div>
+      <h1>Sign in without losing your school day.</h1>
+      <p class="access-intro">Use a one-time email code for an eligible non-student account, or recover a principal password. Student accounts always use their assigned ID and password.</p>
+      <div class="access-tabs" role="tablist" aria-label="Account access options">
+        <button class="access-tab active" id="tab-email" type="button" role="tab" aria-selected="true" aria-controls="email-panel">Email sign-in</button>
+        <button class="access-tab" id="tab-reset" type="button" role="tab" aria-selected="false" aria-controls="reset-panel">Principal password reset</button>
+      </div>
+      <section id="email-panel" class="access-panel" role="tabpanel" aria-labelledby="tab-email">
+        <form id="email-request-form" class="access-form">
+          <div class="module-field"><label for="email-login-address">Registered email</label><input class="module-input" id="email-login-address" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="name@school.com"><p class="module-help">Teachers, parents, librarians and other non-student staff can use this after their email is registered by the principal.</p></div>
+          <button class="module-btn" type="submit">Send 4-digit code</button>
+        </form>
+        <form id="email-verify-form" class="access-form" hidden>
+          <div class="module-notice" id="email-sent-message">If this email belongs to an eligible account, a code has been sent.</div>
+          <input type="hidden" name="challengeId" id="email-challenge-id">
+          <div class="module-field"><label for="email-login-code">4-digit email code</label><input class="module-input access-code" id="email-login-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4}" minlength="4" maxlength="4" required placeholder="0000"></div>
+          <div class="access-actions"><button class="module-btn" type="submit">Verify & sign in</button><button class="module-btn secondary" id="email-resend" type="button">Use a different email / resend</button></div>
+        </form>
+      </section>
+      <section id="reset-panel" class="access-panel" role="tabpanel" aria-labelledby="tab-reset" hidden>
+        <form id="reset-request-form" class="access-form">
+          <div class="module-notice warning">Password recovery is for the principal account only. It signs out existing sessions after the password is changed.</div>
+          <div class="module-field"><label for="reset-email-address">Principal account email</label><input class="module-input" id="reset-email-address" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="principal@school.com"></div>
+          <button class="module-btn" type="submit">Send reset code</button>
+        </form>
+        <form id="reset-verify-form" class="access-form" hidden>
+          <div class="module-notice" id="reset-sent-message">If this email belongs to a principal account, a code has been sent.</div>
+          <input type="hidden" name="challengeId" id="reset-challenge-id">
+          <div class="module-field"><label for="reset-code">4-digit email code</label><input class="module-input access-code" id="reset-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4}" minlength="4" maxlength="4" required placeholder="0000"></div>
+          <div class="module-field"><label for="reset-new-password">New password</label><input class="module-input" id="reset-new-password" name="newPassword" type="password" autocomplete="new-password" minlength="14" maxlength="128" required><p class="module-help">14–128 characters, including uppercase, lowercase, a number and a symbol. No spaces.</p></div>
+          <div class="access-actions"><button class="module-btn" type="submit">Reset password</button><button class="module-btn secondary" id="reset-resend" type="button">Request another code</button></div>
+        </form>
+      </section>
+      <div id="access-message" class="module-notice" hidden aria-live="polite"></div>
+      <div class="access-bottom"><span class="access-lock" aria-hidden="true">✓</span><span>One-time code · 10-minute expiry · limited attempts · no student email sign-in</span></div>
+    </section>
+    <aside class="access-side">
+      <div class="access-side-mark">A</div>
+      <div class="module-eyebrow">BUILT FOR SCHOOL ACCESS</div>
+      <h2>The code is a key, not a password.</h2>
+      <p>Codes expire after 10 minutes, are consumed once and are rate-limited. A successful principal password reset invalidates existing sessions. The browser never receives the mail provider secret or database service key.</p>
+      <div class="access-security-list"><div><span>01</span><div><strong>Registered email only</strong><small>The principal adds or updates staff and guardian email addresses.</small></div></div><div><span>02</span><div><strong>Students stay ID-based</strong><small>OTP sign-in never accepts a student account.</small></div></div><div><span>03</span><div><strong>Private session cookie</strong><small>Sign-in uses the server's existing HttpOnly session.</small></div></div></div>
+      <p class="access-disclaimer">Email delivery requires a configured Brevo API key and verified sender. This page does not fabricate a successful delivery if the provider is unavailable.</p>
+    </aside>
+  </main>
+</body>
+</html>
