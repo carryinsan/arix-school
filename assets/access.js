@@ -1,20 +1,209 @@
 'use strict';
+
 (() => {
-  const $=id=>document.getElementById(id);
-  const esc=v=>String(v||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  let mode='email';
-  function notice(message,type=''){const el=$('access-message');el.textContent=message;el.className=`module-notice ${type}`;el.hidden=false;}
-  function clearNotice(){const el=$('access-message');el.hidden=true;el.textContent='';}
-  function setMode(next){mode=next;const email=next==='email';$('tab-email').classList.toggle('active',email);$('tab-reset').classList.toggle('active',!email);$('tab-email').setAttribute('aria-selected',String(email));$('tab-reset').setAttribute('aria-selected',String(!email));$('email-panel').hidden=!email;$('reset-panel').hidden=email;clearNotice();location.hash=email?'email-login':'reset';}
-  async function send(action,payload){let res;try{res=await fetch('/api/access',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({action,...payload})});}catch{throw new Error('Network connection failed. Check your internet connection and retry.');}let data={};try{data=await res.json();}catch{}if(!res.ok||data.ok===false){const e=new Error(data.error||'Request failed.');e.status=res.status;throw e;}return data;}
-  function formBusy(form,on,text){form.querySelectorAll('button[type=submit]').forEach(b=>{if(on){b.dataset.previous=b.textContent;b.textContent=text||'Please wait…';b.disabled=true;}else{b.disabled=false;b.textContent=b.dataset.previous||'Continue';delete b.dataset.previous;}});}
-  $('tab-email').addEventListener('click',()=>setMode('email'));$('tab-reset').addEventListener('click',()=>setMode('reset'));
-  $('email-request-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;formBusy(form,true,'Sending code…');clearNotice();try{const email=String(new FormData(form).get('email')||'').trim();const r=await send('request_email_login',{email});$('email-challenge-id').value=r.challengeId||'';$('email-sent-message').textContent=r.message||'If eligible, a code has been sent.';form.hidden=true;$('email-verify-form').hidden=false;$('email-login-code').focus();}catch(err){notice(err.message,'error');}finally{formBusy(form,false);}});
-  $('email-verify-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;formBusy(form,true,'Verifying…');clearNotice();try{const fd=new FormData(form);const r=await send('complete_email_login',{challengeId:String(fd.get('challengeId')||''),code:String(fd.get('code')||'').trim()});notice('Signed in. Opening your workspace…','success');location.href=r.redirect||'/enterprise.html';}catch(err){notice(err.message,'error');}finally{formBusy(form,false);}});
-  $('email-resend').addEventListener('click',()=>{$('email-verify-form').hidden=true;$('email-request-form').hidden=false;$('email-login-code').value='';$('email-challenge-id').value='';clearNotice();$('email-login-address').focus();});
-  $('reset-request-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;formBusy(form,true,'Sending reset code…');clearNotice();try{const email=String(new FormData(form).get('email')||'').trim();const r=await send('request_principal_reset',{email});$('reset-challenge-id').value=r.challengeId||'';$('reset-sent-message').textContent=r.message||'If eligible, a code has been sent.';form.hidden=true;$('reset-verify-form').hidden=false;$('reset-code').focus();}catch(err){notice(err.message,'error');}finally{formBusy(form,false);}});
-  $('reset-verify-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.currentTarget;formBusy(form,true,'Resetting password…');clearNotice();try{const fd=new FormData(form);const r=await send('complete_principal_reset',{challengeId:String(fd.get('challengeId')||''),code:String(fd.get('code')||'').trim(),newPassword:String(fd.get('newPassword')||'')});notice(r.message||'Password reset successfully. Return to principal sign-in.','success');$('reset-verify-form').hidden=true;$('reset-request-form').hidden=false;$('reset-code').value='';$('reset-new-password').value='';const p=document.createElement('p');p.innerHTML=`<a class="module-link" href="/principal.html">Return to principal sign-in →</a>`;$('reset-panel').appendChild(p);}catch(err){notice(err.message,'error');}finally{formBusy(form,false);}});
-  $('reset-resend').addEventListener('click',()=>{$('reset-verify-form').hidden=true;$('reset-request-form').hidden=false;$('reset-code').value='';$('reset-new-password').value='';$('reset-challenge-id').value='';clearNotice();$('reset-email-address').focus();});
-  document.querySelectorAll('.access-code').forEach(input=>input.addEventListener('input',()=>{input.value=input.value.replace(/\D/g,'').slice(0,4);}));
-  setMode(location.hash==='#reset'?'reset':'email');
+  const $ = (id) => document.getElementById(id);
+  let activeMode = 'email';
+
+  function showNotice(message, type = '') {
+    const element = $('access-message');
+    element.textContent = String(message || '');
+    element.className = `module-notice${type ? ` ${type}` : ''}`;
+    element.hidden = false;
+  }
+
+  function clearNotice() {
+    const element = $('access-message');
+    element.hidden = true;
+    element.textContent = '';
+    element.className = 'module-notice';
+  }
+
+  function setMode(nextMode, updateHash = true) {
+    activeMode = nextMode === 'reset' ? 'reset' : 'email';
+    const emailMode = activeMode === 'email';
+    $('tab-email').classList.toggle('active', emailMode);
+    $('tab-reset').classList.toggle('active', !emailMode);
+    $('tab-email').setAttribute('aria-selected', String(emailMode));
+    $('tab-reset').setAttribute('aria-selected', String(!emailMode));
+    $('email-panel').hidden = !emailMode;
+    $('reset-panel').hidden = emailMode;
+    clearNotice();
+    if (updateHash) history.replaceState(null, '', emailMode ? '#email-login' : '#reset');
+  }
+
+  async function send(action, payload) {
+    let response;
+    try {
+      response = await fetch('/api/access', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({ action, ...payload })
+      });
+    } catch {
+      throw new Error('Network connection failed. Check your internet connection and retry.');
+    }
+
+    let data = {};
+    try {
+      data = await response.json();
+    } catch {
+      // A non-JSON response is handled as a failed request below.
+    }
+    if (!response.ok || data.ok === false) {
+      const error = new Error(data.error || data.message || 'Request failed. Please try again.');
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function setFormBusy(form, busy, busyLabel = 'Please wait…') {
+    form.querySelectorAll('button[type="submit"]').forEach((button) => {
+      if (busy) {
+        button.dataset.previousLabel = button.textContent;
+        button.textContent = busyLabel;
+        button.disabled = true;
+      } else {
+        button.disabled = false;
+        button.textContent = button.dataset.previousLabel || 'Continue';
+        delete button.dataset.previousLabel;
+      }
+    });
+  }
+
+  function clearResetInputs() {
+    $('reset-code').value = '';
+    $('reset-new-password').value = '';
+    $('reset-challenge-id').value = '';
+  }
+
+  $('tab-email').addEventListener('click', () => setMode('email'));
+  $('tab-reset').addEventListener('click', () => setMode('reset'));
+
+  $('email-request-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setFormBusy(form, true, 'Sending code…');
+    clearNotice();
+    try {
+      const email = String(new FormData(form).get('email') || '').trim();
+      const result = await send('request_email_login', { email });
+      $('email-challenge-id').value = String(result.challengeId || '');
+      $('email-sent-message').textContent = result.message || 'If eligible, a code has been sent.';
+      form.hidden = true;
+      $('email-verify-form').hidden = false;
+      $('email-login-code').focus();
+    } catch (error) {
+      showNotice(error.message || 'Could not request a sign-in code.', 'error');
+    } finally {
+      setFormBusy(form, false);
+    }
+  });
+
+  $('email-verify-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setFormBusy(form, true, 'Verifying…');
+    clearNotice();
+    try {
+      const formData = new FormData(form);
+      const payload = {
+        challengeId: String(formData.get('challengeId') || '').trim(),
+        code: String(formData.get('code') || '').trim()
+      };
+      const result = await send('complete_email_login', payload);
+      showNotice('Signed in. Opening your workspace…', 'success');
+      window.location.assign(result.redirect || '/enterprise.html');
+    } catch (error) {
+      showNotice(error.message || 'Could not verify the code.', 'error');
+    } finally {
+      setFormBusy(form, false);
+    }
+  });
+
+  $('email-resend').addEventListener('click', () => {
+    $('email-verify-form').hidden = true;
+    $('email-request-form').hidden = false;
+    $('email-login-code').value = '';
+    $('email-challenge-id').value = '';
+    clearNotice();
+    $('email-login-address').focus();
+  });
+
+  $('reset-request-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setFormBusy(form, true, 'Sending reset code…');
+    clearNotice();
+    try {
+      const email = String(new FormData(form).get('email') || '').trim();
+      const result = await send('request_principal_reset', { email });
+      $('reset-challenge-id').value = String(result.challengeId || '');
+      $('reset-sent-message').textContent = result.message || 'If eligible, a code has been sent.';
+      form.hidden = true;
+      $('reset-verify-form').hidden = false;
+      $('reset-code').focus();
+    } catch (error) {
+      showNotice(error.message || 'Could not request a password reset code.', 'error');
+    } finally {
+      setFormBusy(form, false);
+    }
+  });
+
+  $('reset-verify-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setFormBusy(form, true, 'Resetting password…');
+    clearNotice();
+    try {
+      const formData = new FormData(form);
+      const payload = {
+        challengeId: String(formData.get('challengeId') || '').trim(),
+        code: String(formData.get('code') || '').trim(),
+        newPassword: String(formData.get('newPassword') || '')
+      };
+      const result = await send('complete_principal_reset', payload);
+      showNotice(result.message || 'Password reset successfully. Return to principal sign-in.', 'success');
+      $('reset-verify-form').hidden = true;
+      $('reset-request-form').hidden = false;
+      clearResetInputs();
+
+      const oldLink = $('reset-return-link');
+      if (oldLink) oldLink.remove();
+      const link = document.createElement('a');
+      link.id = 'reset-return-link';
+      link.className = 'module-link';
+      link.href = '/principal.html';
+      link.textContent = 'Return to principal sign-in';
+      const wrapper = document.createElement('p');
+      wrapper.id = 'reset-return-wrapper';
+      wrapper.appendChild(link);
+      $('reset-return-wrapper')?.remove();
+      $('reset-panel').appendChild(wrapper);
+    } catch (error) {
+      showNotice(error.message || 'Could not reset the password.', 'error');
+    } finally {
+      setFormBusy(form, false);
+    }
+  });
+
+  $('reset-resend').addEventListener('click', () => {
+    $('reset-verify-form').hidden = true;
+    $('reset-request-form').hidden = false;
+    clearResetInputs();
+    clearNotice();
+    $('reset-email-address').focus();
+  });
+
+  document.querySelectorAll('.access-code').forEach((input) => {
+    input.addEventListener('input', () => {
+      input.value = input.value.replace(/\D/g, '').slice(0, 4);
+    });
+  });
+
+  setMode(window.location.hash === '#reset' ? 'reset' : 'email', false);
 })();
