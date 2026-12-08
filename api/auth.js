@@ -84,9 +84,10 @@
  await rateLimit(`auth:login:identifier:${normalized.toLowerCase()}`, 8, 900);
  let query = db.from('school_users').select('id,school_id,role,login_id,email,full_name,password_salt,password_hash,active');
  query = identifier.includes('@') ? query.eq('role', 'principal').eq('email', normalized) : query.eq('login_id', normalized);
- const { data: user, error } = await query.maybeSingle();
- if (error) throw new Error('login lookup failed');
- await db.from('login_sessions').delete().lt('expires_at', new Date().toISOString());
+ const { data: userRows, error } = await query.limit(5);
+ if (error) { console.error('[ArixSchool auth] login lookup failed:', error.code || error.message); throw new Error('login lookup failed'); }
+ const user = Array.isArray(userRows) ? (userRows.find(u => u.active !== false) || userRows[0] || null) : null;
+ try { await db.from('login_sessions').delete().lt('expires_at', new Date().toISOString()); } catch {}
  const valid = user ? await verifyPassword(password, user.password_salt, user.password_hash) : await verifyPassword(password, '00000000000000000000000000000000', '0'.repeat(128));
  if (!user || !user.active || !valid) fail(401, 'The ID/email or password is incorrect.');
  await createSession(req, res, db, user.id);
@@ -94,9 +95,13 @@
  return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name } });
  } if (action === 'me') { const user = await getSessionUser(req, db);
  if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
- const [{ data: school, error: schoolError }, { data: profile, error: profileError }] = await Promise.all([ db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).single(), user.role === 'student' ? db.from('student_profiles').select('class_id,address,mobile,house,date_of_birth').eq('user_id', user.id).maybeSingle() : Promise.resolve({ data: null, error: null }) ]);
- if (schoolError || profileError) throw new Error('profile lookup failed');
- return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name, createdAt: user.created_at }, school, studentProfile: profile });
+ const [{ data: school, error: schoolError }, { data: profile }] = await Promise.all([
+   db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).maybeSingle(),
+   user.role === 'student' ? db.from('student_profiles').select('class_id,address,mobile,house,date_of_birth').eq('user_id', user.id).maybeSingle().catch(() => ({ data: null })) : Promise.resolve({ data: null })
+ ]);
+ if (schoolError) { console.error('[ArixSchool auth] school lookup failed:', schoolError.code || schoolError.message); throw new Error('profile lookup failed'); }
+ if (!school) { try { await destroySession(req, res, db); } catch {} fail(401, 'Please sign in again.', 'AUTH_REQUIRED'); }
+ return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name, createdAt: user.created_at }, school, studentProfile: profile || null });
  } if (action === 'logout') { const user = await getSessionUser(req, db).catch(() => null);
  await destroySession(req, res, db);
  if (user) await audit(db, user, 'logout', 'session', null, {});
