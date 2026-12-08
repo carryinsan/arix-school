@@ -7,7 +7,7 @@
     "node": ">=20.x"
   },
   "scripts": {
-    "check": "node --check api/auth.js && node --check api/backend.js && node --check lib/security.js && node --check assets/client.js && node --check assets/principal.js && node --check assets/teacher.js && node --check assets/student.js"
+    "check": "node --check api/auth.js && node --check api/access.js && node --check api/backend.js && node --check api/modules.js && node --check lib/security.js && node --check lib/notifications.js && node --check assets/client.js && node --check assets/principal.js && node --check assets/teacher.js && node --check assets/teacher-guard.js && node --check assets/student.js && node --check assets/parent.js && node --check assets/admin.js && node --check assets/analytics.js && node --check assets/modules.js && node --check assets/access.js && node --check assets/mobile-shell.js && node --check sw.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.76.1"

@@ -1,5 +1,16 @@
-.access-shortcut{position:fixed;right:14px;bottom:14px;z-index:120;display:inline-flex;align-items:center;gap:8px;padding:10px 13px;border:1px solid #ced8f2;border-radius:999px;background:#fff;color:#2b4dd0;text-decoration:none;font:800 11px/1.3 Inter,ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 28px rgba(23,35,58,.12)}.access-shortcut:hover{background:#f4f6ff;border-color:#aebef5}.access-shortcut:focus-visible{outline:3px solid #315cf577;outline-offset:3px}@media(max-width:520px){.access-shortcut{right:8px;bottom:8px;font-size:10px;padding:9px 11px}}
+.access-shortcut{position:fixed;right:14px;bottom:14px;z-index:70;display:inline-flex;align-items:center;gap:8px;padding:9px 13px;border:1px solid #ced8f2;border-radius:999px;background:#fff;color:#2b4dd0;text-decoration:none;font:800 11px/1.3 Inter,ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 24px rgba(23,35,58,.11)}.access-shortcut:hover{background:#f4f6ff;border-color:#aebef5}.access-shortcut:focus-visible{outline:3px solid #315cf577;outline-offset:3px}
 
 .account-entry-link{display:inline-flex;align-items:center;justify-content:center;margin:12px 14px;padding:9px 12px;border:1px solid #d8e1f4;border-radius:999px;background:#fff;color:#2b4dd0;text-decoration:none;font:800 11px/1.35 Inter,ui-sans-serif,system-ui,sans-serif}.account-entry-link:hover{background:#f4f6ff;border-color:#aebef5}.account-entry-link:focus-visible{outline:3px solid #315cf577;outline-offset:3px}
 
-.module-entry-shortcut{position:fixed;left:14px;bottom:14px;z-index:119;display:inline-flex;align-items:center;gap:8px;padding:10px 13px;border:1px solid #d8e1f4;border-radius:999px;background:#fff;color:#253657;text-decoration:none;font:800 11px/1.3 Inter,ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 28px rgba(23,35,58,.12)}.module-entry-shortcut:hover{background:#f4f6ff;border-color:#aebef5}.module-entry-shortcut:focus-visible{outline:3px solid #315cf577;outline-offset:3px}@media(max-width:520px){.module-entry-shortcut{left:8px;bottom:8px;font-size:10px;padding:9px 11px}.access-shortcut{right:8px;bottom:8px}}
+.module-entry-shortcut{position:fixed;left:14px;bottom:14px;z-index:70;display:inline-flex;align-items:center;gap:8px;padding:9px 13px;border:1px solid #d8e1f4;border-radius:999px;background:#fff;color:#253657;text-decoration:none;font:800 11px/1.3 Inter,ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 24px rgba(23,35,58,.11)}.module-entry-shortcut:hover{background:#f4f6ff;border-color:#aebef5}.module-entry-shortcut:focus-visible{outline:3px solid #315cf577;outline-offset:3px}
+
+@media(max-width:680px){
+  .module-entry-shortcut,.access-shortcut{
+    bottom:calc(72px + env(safe-area-inset-bottom,0px));
+    font-size:10px;
+    padding:7px 10px;
+    opacity:.94;
+  }
+  .module-entry-shortcut{left:8px}
+  .access-shortcut{right:8px}
+}

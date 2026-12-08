@@ -1,6 +1,6 @@
 'use strict';
 
-self.addEventListener('install', event => {
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
@@ -8,24 +8,29 @@ self.addEventListener('activate', event => {
   event.waitUntil(self.clients.claim());
 });
 
+function safeTargetUrl(url) {
+  const s = String(url || '').trim();
+  if (s.startsWith('/') && !s.startsWith('//')) return s;
+  return '/parent.html';
+}
+
 self.addEventListener('message', event => {
-  if (event.data && event.data.type === 'SHOW_NOTIFICATION') {
+  if (event.data && event.data.type === 'SHOW_NOTIFICATION' && event.data.payload) {
     const { title, body, tag, url } = event.data.payload;
-    self.registration.showNotification(title, {
-      body,
-      tag: tag || 'arix-attendance-' + Date.now(),
+    self.registration.showNotification(String(title || 'ArixSchool Update'), {
+      body: String(body || ''),
+      tag: String(tag || 'arix-update-' + Date.now()),
       icon: '/favicon.ico',
       badge: '/favicon.ico',
       vibrate: [200, 100, 200],
-      requireInteraction: true,
-      data: { url: url || '/parent.html' }
+      data: { url: safeTargetUrl(url) }
     });
   }
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/parent.html';
+  const targetUrl = safeTargetUrl(event.notification.data && event.notification.data.url);
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(windowClients => {
       for (const client of windowClients) {
