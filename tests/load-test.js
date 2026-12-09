@@ -147,15 +147,22 @@ if (process.env.ARIX_LOADTEST_WORKER === '1') {
 // MODE 1: LIVE STAGING MULTI-INSTANCE LOAD TEST
 // ============================================================================
 async function runStagingLoadTest() {
+  const fs = require('node:fs');
   const baseUrl = String(process.env.LOADTEST_BASE_URL || '').trim().replace(/\/$/, '');
   if (!baseUrl) {
     console.error('Set LOADTEST_BASE_URL (or pass --local for local 4-instance cluster simulation).');
     process.exit(2);
   }
 
-  const concurrency = Math.max(1, Number(process.env.LOADTEST_CONCURRENCY) || 50);
-  const totalRequests = Math.max(concurrency, Number(process.env.LOADTEST_REQUESTS) || 500);
+  const tiersArg = process.argv.find(a => a.startsWith('--tiers='));
+  const tiersRaw = tiersArg ? tiersArg.slice('--tiers='.length) : String(process.env.LOADTEST_TIERS || '').trim();
+  const tiers = tiersRaw
+    ? tiersRaw.split(',').map(v => Math.max(1, Number(v.trim()) || 0)).filter(Boolean)
+    : [Math.max(1, Number(process.env.LOADTEST_CONCURRENCY) || 50)];
+
+  const requestsPerTierMin = Math.max(1, Number(process.env.LOADTEST_REQUESTS) || 500);
   const sloP95Ms = Math.max(100, Number(process.env.SLO_P95_MS) || 1500);
+  const sloP99Ms = Math.max(sloP95Ms, Number(process.env.SLO_P99_MS) || 3000);
   const sloErrorRateMax = Number.isFinite(Number(process.env.SLO_ERROR_RATE_MAX))
     ? Number(process.env.SLO_ERROR_RATE_MAX)
     : 0.01;
@@ -167,7 +174,7 @@ async function runStagingLoadTest() {
   }
 
   console.log(`[loadtest] Target: ${baseUrl}`);
-  console.log(`[loadtest] Concurrency: ${concurrency}, Requests: ${totalRequests}, SLO p95 <= ${sloP95Ms}ms, max 5xx rate <= ${(sloErrorRateMax * 100).toFixed(2)}%`);
+  console.log(`[loadtest] Concurrency tiers: [${tiers.join(', ')}], SLO p95 <= ${sloP95Ms}ms, p99 <= ${sloP99Ms}ms, max 5xx rate <= ${(sloErrorRateMax * 100).toFixed(2)}%`);
 
   const cookies = [];
   for (const c of creds) {
@@ -185,63 +192,124 @@ async function runStagingLoadTest() {
     cookies.push(`arixschool_session=${match[1]}`);
   }
 
-  const startedAt = Date.now();
-  const results = await runConcurrentPool(totalRequests, concurrency, async (i) => {
-    if (cookies.length > 0) {
-      const cookie = cookies[i % cookies.length];
-      const endpoint = i % 3 === 0 ? '/api/auth' : (i % 3 === 1 ? '/api/v2' : '/api/modules');
-      const payload = endpoint === '/api/auth'
-        ? { action: 'me' }
-        : (endpoint === '/api/v2' ? { action: 'today_dashboard' } : { action: 'bootstrap' });
-      const res = await fetch(`${baseUrl}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(15000)
-      });
+  const tierReports = [];
+  for (const concurrency of tiers) {
+    const totalRequests = Math.max(concurrency * 2, requestsPerTierMin);
+    console.log(`\n[loadtest] --- Tier: concurrency=${concurrency}, requests=${totalRequests} ---`);
+    const startedAt = Date.now();
+    const results = await runConcurrentPool(totalRequests, concurrency, async (i) => {
+      if (cookies.length > 0) {
+        const cookie = cookies[i % cookies.length];
+        const endpoint = i % 3 === 0 ? '/api/auth' : (i % 3 === 1 ? '/api/v2' : '/api/modules');
+        const payload = endpoint === '/api/auth'
+          ? { action: 'me' }
+          : (endpoint === '/api/v2' ? { action: 'today_dashboard' } : { action: 'bootstrap' });
+        const res = await fetch(`${baseUrl}${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15000)
+        });
+        await res.text();
+        return { status: res.status, retryAfter: res.headers.get('retry-after') || null };
+      }
+      const res = await fetch(`${baseUrl}/`, { signal: AbortSignal.timeout(15000) });
       await res.text();
-      return { status: res.status };
-    }
-    const res = await fetch(`${baseUrl}/`, { signal: AbortSignal.timeout(15000) });
-    await res.text();
-    return { status: res.status };
-  });
+      return { status: res.status, retryAfter: res.headers.get('retry-after') || null };
+    });
 
-  const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
-  const statusCounts = {};
-  let serverErrors = 0;
-  for (const r of results) {
-    const k = String(r.status);
-    statusCounts[k] = (statusCounts[k] || 0) + 1;
-    if (r.status === 0 || r.status >= 500) serverErrors += 1;
+    const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    const statusCounts = {};
+    let serverErrors = 0;
+    let rateLimited = 0;
+    let rateLimitedWithRetryAfter = 0;
+    for (const r of results) {
+      const k = String(r.status);
+      statusCounts[k] = (statusCounts[k] || 0) + 1;
+      if (r.status === 0 || r.status >= 500) serverErrors += 1;
+      if (r.status === 429) {
+        rateLimited += 1;
+        if (r.retryAfter) rateLimitedWithRetryAfter += 1;
+      }
+    }
+
+    const stats = summarizeLatencies(results.map(r => r.latencyMs));
+    const errorRate = serverErrors / results.length;
+    const throughputRps = Number((results.length / elapsedSec).toFixed(1));
+
+    // Optional live health/DB telemetry snapshot
+    let healthSnapshot = null;
+    const monitorSecret = String(process.env.MONITORING_SECRET || process.env.CRON_SECRET || '').trim();
+    if (monitorSecret) {
+      try {
+        const hRes = await fetch(`${baseUrl}/api/health?deep=1`, {
+          headers: { Authorization: `Bearer ${monitorSecret}` },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (hRes.ok) healthSnapshot = await hRes.json();
+      } catch {}
+    }
+
+    console.log(`[loadtest] Completed ${results.length} requests in ${elapsedSec.toFixed(2)}s (${throughputRps} req/s)`);
+    console.log(`[loadtest] Latency (ms): min=${stats.min} p50=${stats.p50} p95=${stats.p95} p99=${stats.p99} max=${stats.max}`);
+    console.log(`[loadtest] HTTP Statuses:`, statusCounts, `| 429 rate-limited=${rateLimited} (with Retry-After=${rateLimitedWithRetryAfter})`);
+
+    tierReports.push({
+      concurrency,
+      totalRequests: results.length,
+      elapsedSec: Number(elapsedSec.toFixed(2)),
+      throughputRps,
+      latencyMs: stats,
+      statusCounts,
+      serverErrors,
+      errorRate: Number(errorRate.toFixed(4)),
+      rateLimit: { count429: rateLimited, withRetryAfter: rateLimitedWithRetryAfter },
+      healthSnapshot
+    });
+
+    if (stats.p95 > sloP95Ms) {
+      throw new Error(`SLO violation at concurrency=${concurrency}: p95 latency ${stats.p95}ms > ${sloP95Ms}ms`);
+    }
+    if (stats.p99 > sloP99Ms) {
+      throw new Error(`SLO violation at concurrency=${concurrency}: p99 latency ${stats.p99}ms > ${sloP99Ms}ms`);
+    }
+    if (errorRate > sloErrorRateMax) {
+      throw new Error(`SLO violation at concurrency=${concurrency}: 5xx/network error rate ${(errorRate * 100).toFixed(2)}% > ${(sloErrorRateMax * 100).toFixed(2)}%`);
+    }
   }
 
-  const stats = summarizeLatencies(results.map(r => r.latencyMs));
-  const errorRate = serverErrors / results.length;
-  console.log(`[loadtest] Completed ${results.length} requests in ${elapsedSec.toFixed(2)}s (${(results.length / elapsedSec).toFixed(1)} req/s)`);
-  console.log(`[loadtest] Latency (ms): min=${stats.min} p50=${stats.p50} p95=${stats.p95} p99=${stats.p99} max=${stats.max}`);
-  console.log(`[loadtest] HTTP Statuses:`, statusCounts);
+  if (process.env.LOADTEST_REPORT_PATH) {
+    fs.writeFileSync(process.env.LOADTEST_REPORT_PATH, JSON.stringify({
+      target: baseUrl,
+      ranAt: new Date().toISOString(),
+      slos: { sloP95Ms, sloP99Ms, sloErrorRateMax },
+      tiers: tierReports
+    }, null, 2));
+    console.log(`[loadtest] Wrote JSON report to ${process.env.LOADTEST_REPORT_PATH}`);
+  }
 
   if (process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY) {
-    const { probeRole } = require('../scripts/verify-rpc-security');
+    const { probeRole, runLiveCatalogAudit } = require('../scripts/verify-rpc-security');
     const rpcFailures = await probeRole(
       process.env.SUPABASE_URL.replace(/\/$/, ''),
       process.env.SUPABASE_ANON_KEY,
       process.env.SUPABASE_ANON_KEY,
-      'anon'
+      'anon',
+      { includeLegacy: true }
     );
     if (rpcFailures > 0) {
       throw new Error(`Staging RPC security check failed (${rpcFailures} unauthorized calls succeeded)`);
     }
+    const serviceKey = String(process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (serviceKey) {
+      const catRes = await runLiveCatalogAudit(process.env.SUPABASE_URL.replace(/\/$/, ''), serviceKey);
+      if (!catRes.ok) {
+        throw new Error(`Staging catalog security audit failed: ${(catRes.issues || []).join('; ')}`);
+      }
+    }
   }
 
-  if (stats.p95 > sloP95Ms) {
-    throw new Error(`SLO violation: p95 latency ${stats.p95}ms > ${sloP95Ms}ms`);
-  }
-  if (errorRate > sloErrorRateMax) {
-    throw new Error(`SLO violation: 5xx/network error rate ${(errorRate * 100).toFixed(2)}% > ${(sloErrorRateMax * 100).toFixed(2)}%`);
-  }
-  console.log('[loadtest] PASS: Staging multi-instance load test met all SLOs.');
+  console.log('[loadtest] PASS: Staging multi-instance load test met all SLOs across all concurrency tiers.');
 }
 
 // ============================================================================

@@ -1,0 +1,104 @@
+name: Release Verification
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_staging_loadtest:
+        description: "Run live multi-instance staging load test (100/250/500/1000 concurrency tiers)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  verify-offline-and-security:
+    name: Build, Security Audit, Unit, E2E, Cluster Load, DR Drill & Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies cleanly (npm ci)
+        run: npm ci
+
+      - name: Syntax check all modules, APIs, assets, and scripts
+        run: npm run check
+
+      - name: Run full automated unit & security test suite
+        run: npm test
+
+      - name: Run static database security & privilege audit
+        run: npm run audit:db
+
+      - name: Run end-to-end portal, CSRF, auth & health suite
+        run: npm run test:e2e
+
+      - name: Run local 4-instance real-HTTP cluster load & revocation test
+        run: npm run loadtest:local
+
+      - name: Run automated backup & disaster-recovery restoration drill
+        run: npm run drill:backup
+
+      - name: Run large-school database & storage-optimizer benchmarks
+        run: npm run bench:large-school
+
+  verify-live-staging:
+    name: Live Staging RPC, Effective Catalog ACLs & Multi-Tier Load Verification
+    runs-on: ubuntu-latest
+    needs: verify-offline-and-security
+    if: ${{ secrets.STAGING_SUPABASE_URL != '' && secrets.STAGING_SUPABASE_ANON_KEY != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies cleanly (npm ci)
+        run: npm ci
+
+      - name: Verify live unauthorized RPC denial & PostgreSQL effective catalog ACLs
+        env:
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          SUPABASE_AUTHENTICATED_JWT: ${{ secrets.STAGING_SUPABASE_AUTH_JWT }}
+          SUPABASE_SECRET_KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}
+        run: npm run audit:db -- --live
+
+      - name: Run staged multi-instance load test (100, 250, 500, 1000 concurrent users)
+        if: ${{ secrets.STAGING_BASE_URL != '' && (github.event_name != 'workflow_dispatch' || inputs.run_staging_loadtest == 'true') }}
+        env:
+          LOADTEST_BASE_URL: ${{ secrets.STAGING_BASE_URL }}
+          LOADTEST_CREDENTIALS_JSON: ${{ secrets.STAGING_LOADTEST_CREDENTIALS_JSON }}
+          LOADTEST_TIERS: "100,250,500,1000"
+          LOADTEST_REQUESTS: "1000"
+          SLO_P95_MS: "1500"
+          SLO_P99_MS: "3000"
+          SLO_ERROR_RATE_MAX: "0.01"
+          MONITORING_SECRET: ${{ secrets.STAGING_MONITORING_SECRET }}
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          SUPABASE_SECRET_KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}
+          LOADTEST_REPORT_PATH: "staging-loadtest-report.json"
+        run: npm run loadtest
+
+      - name: Upload staging load test report
+        if: ${{ always() && hashFiles('staging-loadtest-report.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-loadtest-report
+          path: staging-loadtest-report.json

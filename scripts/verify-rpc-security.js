@@ -2,17 +2,22 @@
 'use strict';
 
 /**
- * ArixSchool 2.2 — Direct Unauthorized RPC & Table Access Verification Script
+ * ArixSchool 2.3 — Automated Live RPC Permission & Catalog Security Verification
  *
- * Tests direct PostgREST access against a live/staging Supabase instance using
- * unauthorized roles (`anon`, and optionally an `authenticated` user JWT) to
- * prove that all SECURITY DEFINER RPCs and internal tables reject unauthorized
- * callers with HTTP 401/403 / PostgreSQL 42501 (`permission denied`).
+ * 1. Tests direct PostgREST access against a live/staging Supabase instance using
+ *    unauthorized roles (`anon`, and optionally an `authenticated` user JWT) to
+ *    prove that ALL SECURITY DEFINER RPCs and internal tables reject unauthorized
+ *    callers with HTTP 401/403 / PostgreSQL 42501 (`permission denied`).
+ * 2. When `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`) is also provided,
+ *    invokes `rpc/arix_audit_database_security` as `service_role` to verify ACTUAL
+ *    effective PostgreSQL catalog ACLs (`pg_proc`, `has_function_privilege`,
+ *    `pg_default_acl` global default ACLs, `has_schema_privilege`, and RLS).
  *
  * Usage:
  *   SUPABASE_URL=https://xxx.supabase.co \
  *   SUPABASE_ANON_KEY=eyJ... \
  *   [SUPABASE_AUTHENTICATED_JWT=eyJ...] \
+ *   [SUPABASE_SECRET_KEY=eyJ...] \
  *   node scripts/verify-rpc-security.js
  */
 
@@ -21,10 +26,12 @@ const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 const RPC_PROBES = [
   {
     name: 'next_certificate_number',
+    required: true,
     payload: { p_school_id: ZERO_UUID, p_year: 2026 }
   },
   {
     name: 'enroll_applicant_atomic',
+    required: true,
     payload: {
       p_school_id: ZERO_UUID,
       p_actor_id: ZERO_UUID,
@@ -47,6 +54,7 @@ const RPC_PROBES = [
   },
   {
     name: 'rollover_execute_atomic',
+    required: true,
     payload: {
       p_school_id: ZERO_UUID,
       p_actor_id: ZERO_UUID,
@@ -61,6 +69,7 @@ const RPC_PROBES = [
   },
   {
     name: 'inventory_adjust_stock_atomic',
+    required: true,
     payload: {
       p_school_id: ZERO_UUID,
       p_actor_id: ZERO_UUID,
@@ -75,18 +84,58 @@ const RPC_PROBES = [
   },
   {
     name: 'import_parents_atomic',
+    required: true,
     payload: {
       p_school_id: ZERO_UUID,
       p_parents: []
     }
+  },
+  {
+    name: 'arix_lockdown_security_definer_functions',
+    required: true,
+    payload: {}
+  },
+  {
+    name: 'arix_audit_database_security',
+    required: true,
+    payload: {}
+  },
+  {
+    name: 'arix_auto_lockdown_security_definer',
+    required: false,
+    payload: {}
   }
 ];
 
-async function probeRole(baseUrl, apiKey, bearerToken, roleLabel) {
+const OPTIONAL_LEGACY_RPCS = [
+  'complete_principal_registration',
+  'complete_principal_password_reset',
+  'consume_school_email_login_code',
+  'create_student_account',
+  'bulk_create_student_accounts',
+  'rotate_student_credentials_batch',
+  'archive_student_class',
+  'principal_update_student',
+  'create_school_account_with_links',
+  'confirm_school_fee_payment',
+  'issue_school_library_book',
+  'return_school_library_book',
+  'restore_school_backup_tx'
+];
+
+async function probeRole(baseUrl, apiKey, bearerToken, roleLabel, options = {}) {
+  const includeLegacy = Boolean(options.includeLegacy);
   let failures = 0;
   console.log(`\n[verify-rpc-security] Probing as role="${roleLabel}" against ${baseUrl}`);
 
-  for (const probe of RPC_PROBES) {
+  const probes = includeLegacy
+    ? [
+        ...RPC_PROBES,
+        ...OPTIONAL_LEGACY_RPCS.map(name => ({ name, required: false, payload: {} }))
+      ]
+    : RPC_PROBES;
+
+  for (const probe of probes) {
     const res = await fetch(`${baseUrl}/rest/v1/rpc/${probe.name}`, {
       method: 'POST',
       headers: {
@@ -101,8 +150,11 @@ async function probeRole(baseUrl, apiKey, bearerToken, roleLabel) {
     let body = null;
     try { body = JSON.parse(text); } catch {}
     const pgCode = body && body.code;
-    const denied = res.status === 401 || res.status === 403 || pgCode === '42501';
-    if (denied) {
+    const strictDenied = res.status === 401 || res.status === 403 || pgCode === '42501';
+    const notExposed = res.status === 404 || pgCode === 'PGRST202';
+    const passed = probe.required ? strictDenied : (strictDenied || notExposed);
+
+    if (passed) {
       console.log(`  PASS  rpc/${probe.name} -> HTTP ${res.status}${pgCode ? ` (PG ${pgCode})` : ''}`);
     } else {
       failures += 1;
@@ -133,29 +185,67 @@ async function probeRole(baseUrl, apiKey, bearerToken, roleLabel) {
   return failures;
 }
 
+async function runLiveCatalogAudit(baseUrl, serviceRoleKey) {
+  console.log(`\n[verify-rpc-security] Running live PostgreSQL catalog audit via rpc/arix_audit_database_security...`);
+  const res = await fetch(`${baseUrl}/rest/v1/rpc/arix_audit_database_security`, {
+    method: 'POST',
+    headers: {
+      apikey: serviceRoleKey,
+      Authorization: `Bearer ${serviceRoleKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: '{}',
+    signal: AbortSignal.timeout(15000)
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {}
+  if (!res.ok || !body || typeof body !== 'object') {
+    console.error(`  FAIL  rpc/arix_audit_database_security failed: HTTP ${res.status}: ${text.slice(0, 300)}`);
+    return { ok: false, issues: [`HTTP ${res.status}`] };
+  }
+  if (!body.ok) {
+    console.error(`  FAIL  Live PostgreSQL catalog audit reported ${(body.issues || []).length} issue(s):`);
+    for (const issue of (body.issues || [])) {
+      console.error(`        - ${issue}`);
+    }
+    return body;
+  }
+  console.log('  PASS  Live PostgreSQL catalog audit passed (schema CREATE, all SECURITY DEFINER functions, event-trigger function, global default ACLs, and school_sequences RLS verified).');
+  return body;
+}
+
 async function main() {
   const baseUrl = String(process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
   const anonKey = String(process.env.SUPABASE_ANON_KEY || '').trim();
   const authJwt = String(process.env.SUPABASE_AUTHENTICATED_JWT || '').trim();
+  const serviceKey = String(process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
   if (!baseUrl || !anonKey) {
-    console.error('Usage: SUPABASE_URL=https://... SUPABASE_ANON_KEY=... [SUPABASE_AUTHENTICATED_JWT=...] node scripts/verify-rpc-security.js');
+    console.error('Usage: SUPABASE_URL=https://... SUPABASE_ANON_KEY=... [SUPABASE_AUTHENTICATED_JWT=...] [SUPABASE_SECRET_KEY=...] node scripts/verify-rpc-security.js');
     process.exit(2);
   }
 
   let totalFailures = 0;
-  totalFailures += await probeRole(baseUrl, anonKey, anonKey, 'anon');
+  totalFailures += await probeRole(baseUrl, anonKey, anonKey, 'anon', { includeLegacy: true });
   if (authJwt) {
-    totalFailures += await probeRole(baseUrl, anonKey, authJwt, 'authenticated');
+    totalFailures += await probeRole(baseUrl, anonKey, authJwt, 'authenticated', { includeLegacy: true });
   } else {
     console.log('\n[verify-rpc-security] Note: Set SUPABASE_AUTHENTICATED_JWT to also verify an authenticated user JWT.');
   }
 
+  if (serviceKey) {
+    const auditResult = await runLiveCatalogAudit(baseUrl, serviceKey);
+    if (!auditResult.ok) totalFailures += (auditResult.issues && auditResult.issues.length) || 1;
+  } else {
+    console.log('[verify-rpc-security] Note: Set SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) to also verify live PostgreSQL catalog default ACLs.');
+  }
+
   if (totalFailures > 0) {
-    console.error(`\nFAILED: ${totalFailures} unauthorized RPC/table access check(s) were NOT denied!`);
+    console.error(`\nFAILED: ${totalFailures} RPC/table/catalog security check(s) failed!`);
     process.exit(1);
   }
-  console.log('\nPASS: All SECURITY DEFINER RPCs and school_sequences rejected unauthorized roles.');
+  console.log('\nPASS: All SECURITY DEFINER RPCs, school_sequences, and effective privileges passed verification.');
 }
 
 if (require.main === module) {
@@ -165,4 +255,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { RPC_PROBES, probeRole };
+module.exports = { RPC_PROBES, OPTIONAL_LEGACY_RPCS, probeRole, runLiveCatalogAudit };

@@ -1790,7 +1790,8 @@ test('38. SECURITY DEFINER functions lock search_path, revoke PUBLIC/anon/authen
     const fnName = requiredFunctions[i];
     const block = fnBlocks[i];
     assert.ok(block.includes(`public.${fnName}`), `Function ${fnName} must be schema-qualified in public`);
-    assert.ok(/SECURITY DEFINER\s+SET search_path = pg_catalog, public, pg_temp/i.test(block), `${fnName} must lock search_path = pg_catalog, public, pg_temp`);
+    assert.ok(/SECURITY DEFINER\s+SET search_path = pg_catalog, pg_temp/i.test(block), `${fnName} must lock strictly trusted search_path = pg_catalog, pg_temp`);
+    assert.ok(!/SET search_path = [^;\n]*\bpublic\b/i.test(block), `${fnName} must NOT include public in search_path`);
     assert.ok(new RegExp(`REVOKE ALL ON FUNCTION public\\.${fnName}[\\s\\S]*?FROM PUBLIC`, 'i').test(prodSql), `${fnName} must REVOKE ALL FROM PUBLIC`);
     assert.ok(prodSql.includes(`public.${fnName}(`), `${fnName} signature must be in anon/authenticated/service_role lockdown block`);
     assert.ok(lockSql.includes(`'${fnName}'`), `${fnName} must be covered by idempotent lockdown migration`);
@@ -1802,6 +1803,12 @@ test('38. SECURITY DEFINER functions lock search_path, revoke PUBLIC/anon/authen
   assert.ok(!/GRANT EXECUTE ON FUNCTION [^;\n]*\bTO\s+(PUBLIC|anon|authenticated)\b/i.test(prodSql), 'Must never grant EXECUTE to PUBLIC, anon, or authenticated');
   assert.ok(/ALTER TABLE public\.school_sequences ENABLE ROW LEVEL SECURITY/i.test(prodSql), 'school_sequences must enable RLS');
   assert.ok(/REVOKE ALL ON TABLE public\.school_sequences FROM PUBLIC/i.test(prodSql), 'school_sequences must revoke PUBLIC privileges');
+  assert.ok(/REVOKE CREATE ON SCHEMA public FROM PUBLIC/i.test(prodSql), 'production migration must revoke CREATE on schema public');
+  assert.ok(/ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC/i.test(lockSql), 'lockdown migration must apply global default privilege revocations per role');
+  assert.ok(/REVOKE ALL ON FUNCTION public\.arix_auto_lockdown_security_definer\(\) FROM PUBLIC/i.test(lockSql), 'event trigger function must be explicitly locked down');
+  const { auditMigrationsStatic } = require('../scripts/audit-db-security');
+  const staticAudit = auditMigrationsStatic(path.join(__dirname, '..', 'supabase', 'migrations'));
+  assert.strictEqual(staticAudit.ok, true, `Static DB audit failed: ${staticAudit.issues.join('; ')}`);
 
   // Verify scripts/verify-rpc-security.js probeRole rejects open RPCs and passes when all return 403/42501
   const { probeRole } = require('../scripts/verify-rpc-security');
@@ -2085,6 +2092,97 @@ test('42. bumpSchoolReadEpoch invalidates school read cache keys across instance
     if (origUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL; else process.env.UPSTASH_REDIS_REST_URL = origUrl;
     if (origTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN; else process.env.UPSTASH_REDIS_REST_TOKEN = origTok;
     sec.resetSecurityCaches();
+  }
+});
+
+// ============================================================================
+// TEST 43: Error Monitoring, Secret Scrubbing & Alert Cooldown Deduplication
+// ============================================================================
+test('43. Monitoring scrubs sensitive secrets, tracks metrics, and deduplicates webhook alerts', async () => {
+  const mon = require('../lib/monitoring');
+  mon.resetMonitoringState();
+
+  const origFetch = global.fetch;
+  const origWebhook = process.env.ALERT_WEBHOOK_URL;
+  const sentPayloads = [];
+  try {
+    process.env.ALERT_WEBHOOK_URL = 'https://alerts.example.local/hook';
+    global.fetch = async (url, init) => {
+      sentPayloads.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200 };
+    };
+
+    const entry = mon.reportError(new Error('DB timeout with Bearer supersecret123'), {
+      password: 'plain-password',
+      token: 'tok-xyz',
+      route: '/api/v2'
+    });
+    assert.ok(!entry.message.includes('supersecret123'), 'Bearer tokens must be scrubbed from error messages');
+    assert.strictEqual(entry.context.password, '[REDACTED]');
+    assert.strictEqual(entry.context.token, '[REDACTED]');
+    assert.strictEqual(entry.context.route, '/api/v2');
+
+    // Second identical error within cooldown must NOT spam webhook
+    mon.reportError(new Error('DB timeout with Bearer supersecret123'), { route: '/api/v2' });
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(sentPayloads.length, 1, 'Identical errors within cooldown must be deduplicated');
+
+    mon.alertDegradedState('upstash_redis', 'ECONNREFUSED', { breakerState: 'OPEN' });
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(sentPayloads.length, 2, 'Distinct degraded-state alert must be dispatched');
+
+    const metrics = mon.getHealthMetrics();
+    assert.strictEqual(metrics.error5xxCount, 2);
+    assert.strictEqual(metrics.degradedEventsCount, 1);
+    assert.strictEqual(metrics.alertingConfigured, true);
+  } finally {
+    global.fetch = origFetch;
+    if (origWebhook === undefined) delete process.env.ALERT_WEBHOOK_URL; else process.env.ALERT_WEBHOOK_URL = origWebhook;
+    mon.resetMonitoringState();
+  }
+});
+
+// ============================================================================
+// TEST 44: /api/health Public Minimal Status vs Authenticated Telemetry
+// ============================================================================
+test('44. /api/health hides internal telemetry publicly and exposes full diagnostics to authorized monitors', async () => {
+  const healthHandler = require('../api/health');
+  const origSecret = process.env.MONITORING_SECRET;
+  try {
+    process.env.MONITORING_SECRET = 'monitor-secret-0123456789abcdef';
+
+    const makeRes = () => {
+      const headers = {};
+      return {
+        statusCode: 0,
+        headersSent: false,
+        writableEnded: false,
+        body: '',
+        setHeader(k, v) { headers[k.toLowerCase()] = v; },
+        getHeader(k) { return headers[k.toLowerCase()]; },
+        end(data) { this.body = String(data || ''); this.writableEnded = true; }
+      };
+    };
+
+    const resPub = makeRes();
+    await healthHandler({ method: 'GET', url: '/api/health', headers: {} }, resPub);
+    const pubJson = JSON.parse(resPub.body);
+    assert.strictEqual(resPub.statusCode, 200);
+    assert.strictEqual(pubJson.status, 'healthy');
+    assert.strictEqual(pubJson.metrics, undefined);
+
+    const resAuth = makeRes();
+    await healthHandler({
+      method: 'GET',
+      url: '/api/health',
+      headers: { authorization: 'Bearer monitor-secret-0123456789abcdef' }
+    }, resAuth);
+    const authJson = JSON.parse(resAuth.body);
+    assert.strictEqual(resAuth.statusCode, 200);
+    assert.ok(authJson.metrics && typeof authJson.metrics.uptimeSeconds === 'number');
+    assert.ok(authJson.rateLimiter && authJson.rateLimiter.circuitBreaker && typeof authJson.rateLimiter.circuitBreaker.state === 'string');
+  } finally {
+    if (origSecret === undefined) delete process.env.MONITORING_SECRET; else process.env.MONITORING_SECRET = origSecret;
   }
 });
 
