@@ -3,7 +3,7 @@ const crypto = require('node:crypto');
 const {
   fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin,
   clientIp, rateLimit, hashPassword, randomId, randomPassword,
-  getSessionUser, requireUser, textField, safeSearchToken, validUuid, strictIsoDateTime, audit, sendError
+  getSessionUser, getSchoolReadEpoch, bumpSchoolReadEpoch, requireUser, textField, safeSearchToken, validUuid, strictIsoDateTime, audit, sendError
 } = require('../lib/security');
 const {
   notifyStudentsAndParents,
@@ -13,7 +13,7 @@ const {
 } = require('../lib/notifications');
 const { canRoleViewCalendarRecord } = require('../lib/visibility');
 const { LruTtlCache } = require('../lib/scale-engine');
-const modulesReadCache = new LruTtlCache({ maxEntries: 1000, defaultTtlMs: 10000 });
+const modulesReadCache = new LruTtlCache({ maxEntries: 1000, defaultTtlMs: 5000 });
 const MODULE_WRITE_ACTIONS = new Set(['create', 'update', 'archive', 'restore', 'create_account', 'set_user_email', 'fee_create_invoice', 'fee_bulk_invoice', 'fee_record_payment', 'fee_confirm_payment', 'library_create_book', 'library_issue', 'library_return', 'attendance_period_save']);
 const { packModuleData, unpackModuleData, unpackModuleRow, unpackModuleRows, isInternalStorageRow, COLD_BUNDLE_MODULES, readAttendanceMerged, readLibraryLoansMerged, readModuleRecordsMerged } = require('../lib/storage-optimizer');
 
@@ -1266,10 +1266,12 @@ async function handle(req, res) {
   const action = textField(body.action, 'Action', 1, 60);
   if (MODULE_WRITE_ACTIONS.has(action)) {
     modulesReadCache.invalidatePrefix(`${user.school_id}:`);
+    await bumpSchoolReadEpoch(user.school_id);
   }
   if (action === 'bootstrap') {
-    const cacheKey = `${user.school_id}:${user.id}:bootstrap`;
-    const data = await modulesReadCache.getOrLoad(cacheKey, 10000, () => bootstrap(db, user));
+    const epoch = await getSchoolReadEpoch(user.school_id);
+    const cacheKey = `${user.school_id}:e${epoch}:${user.id}:bootstrap`;
+    const data = await modulesReadCache.getOrLoad(cacheKey, 5000, () => bootstrap(db, user));
     return json(res, 200, data);
   }
   if (action === 'list') return json(res, 200, { ok: true, ...await listModuleRecords(db, user, body) });

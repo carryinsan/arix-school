@@ -64,13 +64,13 @@ async function handle(req, res) {
   const ip = clientIp(req);
 
   if (action === 'principal_request_code') {
-    await rateLimit(`auth:request-code:ip:${ip}`, 30, 3600);
+    await rateLimit(`auth:request-code:ip:${ip}`, 30, 3600, { tier: 'auth-critical' });
     const fullName = textField(body.fullName, 'Full name', 2, 120);
     const email = textField(body.email, 'Email', 5, 254).toLowerCase();
     const password = body.password;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
     if (!strongPassword(password)) fail(400, 'Use 14–128 characters with uppercase, lowercase, a number, and a symbol; avoid spaces.');
-    await rateLimit(`auth:request-code:email:${email}`, 3, 3600);
+    await rateLimit(`auth:request-code:email:${email}`, 3, 3600, { tier: 'auth-critical' });
     const { data: existing, error: existingError } = await db.from('school_users').select('id').eq('role', 'principal').eq('email', email).maybeSingle();
     if (existingError) throw new Error('principal email lookup failed');
     if (existing) fail(409, 'This email already has a principal account. Sign in instead; account recovery is not enabled.');
@@ -105,7 +105,7 @@ async function handle(req, res) {
   }
 
   if (action === 'principal_verify_code') {
-    await rateLimit(`auth:verify-code:ip:${ip}`, 60, 900);
+    await rateLimit(`auth:verify-code:ip:${ip}`, 60, 900, { tier: 'auth-critical' });
     const challengeId = textField(body.challengeId, 'Verification session', 36, 36);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)) {
       fail(400, 'The verification session is invalid. Request a new code.');
@@ -113,7 +113,7 @@ async function handle(req, res) {
     const code = String(body.code || '').trim();
     if (!/^\d{4}$/.test(code)) fail(400, 'Enter the 4-digit code from your email.');
     const schoolName = textField(body.schoolName, 'School name', 2, 120);
-    await rateLimit(`auth:verify-code:challenge:${challengeId}`, 6, 900);
+    await rateLimit(`auth:verify-code:challenge:${challengeId}`, 6, 900, { tier: 'auth-critical' });
     const schoolCode = randomId('ARX-', 8);
     const { data: registration, error } = await db.rpc('complete_principal_registration', {
       p_challenge_id: challengeId,
@@ -145,12 +145,12 @@ async function handle(req, res) {
 
   if (action === 'login') {
     // High campus-NAT IP burst allowance while keeping per-identifier brute-force guard strict (8 / 15m)
-    await rateLimit(`auth:login:ip:${ip}`, 600, 900);
+    await rateLimit(`auth:login:ip:${ip}`, 600, 900, { tier: 'auth-login' });
     const identifier = textField(body.identifier, 'Email or ID', 3, 254);
     const password = body.password;
     if (typeof password !== 'string' || password.length < 1 || password.length > 128) fail(400, 'Enter your password.');
     const normalized = identifier.includes('@') ? identifier.toLowerCase() : identifier.toUpperCase();
-    await rateLimit(`auth:login:identifier:${normalized.toLowerCase()}`, 8, 900);
+    await rateLimit(`auth:login:identifier:${normalized.toLowerCase()}`, 8, 900, { tier: 'auth-login' });
     let query = db.from('school_users').select('id,school_id,role,login_id,email,full_name,password_salt,password_hash,active');
     query = identifier.includes('@') ? query.eq('role', 'principal').eq('email', normalized) : query.eq('login_id', normalized);
     const { data: userRows, error } = await query.limit(5);
@@ -207,10 +207,10 @@ async function handle(req, res) {
   }
 
   if (action === 'logout_all') {
-    await rateLimit(`auth:logout-all:ip:${ip}`, 120, 300);
-    const user = await getSessionUser(req, db);
+    await rateLimit(`auth:logout-all:ip:${ip}`, 120, 300, { tier: 'auth-login' });
+    const user = await getSessionUser(req, db, { fresh: true });
     if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
-    await rateLimit(`auth:logout-all:user:${user.id}`, 20, 300);
+    await rateLimit(`auth:logout-all:user:${user.id}`, 20, 300, { tier: 'auth-login' });
     await destroyAllUserSessions(req, res, db, user.id);
     await audit(db, user, 'logout_all_sessions', 'session', null, {});
     return json(res, 200, { ok: true, message: 'Signed out from all devices.' });

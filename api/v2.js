@@ -3,7 +3,7 @@ const crypto = require('node:crypto');
 const {
   fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin,
   clientIp, rateLimit, hashPassword, randomId, randomPassword,
-  getSessionUser, requireUser, textField, safeSearchToken, validUuid,
+  getSessionUser, invalidateUserSessions, getSchoolReadEpoch, bumpSchoolReadEpoch, requireUser, textField, safeSearchToken, validUuid,
   transcriptSignature, audit, sendError
 } = require('../lib/security');
 const {
@@ -23,7 +23,7 @@ const {
 const { parseXlsxBase64 } = require('../lib/xlsx');
 const { runSmartRemindersForSchool } = require('../lib/reminders');
 const { LruTtlCache } = require('../lib/scale-engine');
-const v2ReadCache = new LruTtlCache({ maxEntries: 1500, defaultTtlMs: 8000 });
+const v2ReadCache = new LruTtlCache({ maxEntries: 1500, defaultTtlMs: 5000 });
 const {
   packModuleData,
   unpackModuleData,
@@ -1259,6 +1259,7 @@ async function rolloverExecute(db, user, body) {
       p_copy_timetable: copyTimetable
     });
     if (!rpcErr && rpcRes?.ok) {
+      if (mode === 'graduate') await Promise.all(studentIds.map(sid => invalidateUserSessions(sid)));
       await audit(db, user, 'academic_year_rollover', 'class', fromClassId, { mode, toClassId, count: studentIds.length, newYearCreated: nextAcademicYear, transactional: true });
       return { ok: true, count: studentIds.length, mode, newYearCreated: nextAcademicYear };
     }
@@ -1347,6 +1348,7 @@ async function rolloverExecute(db, user, body) {
       }
     }
 
+    if (mode === 'graduate') await Promise.all(studentIds.map(sid => invalidateUserSessions(sid)));
     await audit(db, user, 'academic_year_rollover', 'class', fromClassId, { mode, toClassId, count: studentIds.length, newYearCreated });
     return { ok: true, count: studentIds.length, mode, newYearCreated };
   } catch (err) {
@@ -2809,7 +2811,7 @@ async function verifySchoolBackup(db, user, body) {
 
 async function restoreSchoolBackup(db, user, body) {
   requireUser(user, ['principal']);
-  await rateLimit(`backup:restore:${user.id}`, 3, 3600);
+  await rateLimit(`backup:restore:${user.id}`, 3, 3600, { tier: 'auth-login' });
   const bk = body.backup;
   const dryRun = body.dryRun === true;
   const { valid, counts, issues } = validateBackupObject(bk, user.school_id);
@@ -2988,10 +2990,12 @@ async function handle(req, res) {
     await rateLimit(`v2:write:${user.id}`, 120, 60);
     checkIdempotency(user.id, action, body._idemKey);
     v2ReadCache.invalidatePrefix(`${user.school_id}:`);
+    await bumpSchoolReadEpoch(user.school_id);
   }
 
   if (action === 'today_dashboard') {
-    const data = await v2ReadCache.getOrLoad(`${user.school_id}:${user.id}:today_dashboard`, 8000, () => todayDashboard(db, user));
+    const epoch = await getSchoolReadEpoch(user.school_id);
+    const data = await v2ReadCache.getOrLoad(`${user.school_id}:e${epoch}:${user.id}:today_dashboard`, 5000, () => todayDashboard(db, user));
     return json(res, 200, data);
   }
   if (action === 'global_search') return json(res, 200, await globalSearch(db, user, body));
@@ -3000,7 +3004,8 @@ async function handle(req, res) {
   if (action === 'approval_decide') return json(res, 200, await approvalDecide(db, user, body));
   if (action === 'enroll_applicant') return json(res, 201, await enrollApplicant(db, user, body));
   if (action === 'setup_wizard_status') {
-    const data = await v2ReadCache.getOrLoad(`${user.school_id}:${user.id}:setup_wizard_status`, 10000, () => setupWizardStatus(db, user));
+    const epoch = await getSchoolReadEpoch(user.school_id);
+    const data = await v2ReadCache.getOrLoad(`${user.school_id}:e${epoch}:${user.id}:setup_wizard_status`, 5000, () => setupWizardStatus(db, user));
     return json(res, 200, data);
   }
   if (action === 'rollover_preview') return json(res, 200, await rolloverPreview(db, user, body));

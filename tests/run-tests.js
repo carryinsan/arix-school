@@ -1766,6 +1766,328 @@ test('37. mapWithConcurrency bounds active workers and stops cleanly at wall-clo
   assert.strictEqual(out[11], 22);
 });
 
+
+// ============================================================================
+// TEST 38: SECURITY DEFINER Migration Lockdown & Unauthorized RPC Probe
+// ============================================================================
+test('38. SECURITY DEFINER functions lock search_path, revoke PUBLIC/anon/authenticated, and grant only service_role', async () => {
+  const prodSql = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'migrations', '20261209_production_hardening.sql'), 'utf8');
+  const lockSql = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'migrations', '20261209_security_definer_lockdown.sql'), 'utf8');
+
+  const requiredFunctions = [
+    'next_certificate_number',
+    'enroll_applicant_atomic',
+    'rollover_execute_atomic',
+    'inventory_adjust_stock_atomic',
+    'import_parents_atomic'
+  ];
+
+  // Every CREATE OR REPLACE FUNCTION ... SECURITY DEFINER must set search_path = pg_catalog, public, pg_temp
+  const fnBlocks = prodSql.split(/CREATE OR REPLACE FUNCTION/i).slice(1);
+  assert.strictEqual(fnBlocks.length, requiredFunctions.length, 'Expected 5 SECURITY DEFINER functions in production hardening migration');
+
+  for (let i = 0; i < requiredFunctions.length; i++) {
+    const fnName = requiredFunctions[i];
+    const block = fnBlocks[i];
+    assert.ok(block.includes(`public.${fnName}`), `Function ${fnName} must be schema-qualified in public`);
+    assert.ok(/SECURITY DEFINER\s+SET search_path = pg_catalog, public, pg_temp/i.test(block), `${fnName} must lock search_path = pg_catalog, public, pg_temp`);
+    assert.ok(new RegExp(`REVOKE ALL ON FUNCTION public\\.${fnName}[\\s\\S]*?FROM PUBLIC`, 'i').test(prodSql), `${fnName} must REVOKE ALL FROM PUBLIC`);
+    assert.ok(prodSql.includes(`public.${fnName}(`), `${fnName} signature must be in anon/authenticated/service_role lockdown block`);
+    assert.ok(lockSql.includes(`'${fnName}'`), `${fnName} must be covered by idempotent lockdown migration`);
+  }
+
+  assert.ok(/REVOKE ALL ON FUNCTION %s FROM anon/i.test(prodSql), 'Must revoke from anon');
+  assert.ok(/REVOKE ALL ON FUNCTION %s FROM authenticated/i.test(prodSql), 'Must revoke from authenticated');
+  assert.ok(/GRANT EXECUTE ON FUNCTION %s TO service_role/i.test(prodSql), 'Must grant EXECUTE to service_role');
+  assert.ok(!/GRANT EXECUTE ON FUNCTION [^;\n]*\bTO\s+(PUBLIC|anon|authenticated)\b/i.test(prodSql), 'Must never grant EXECUTE to PUBLIC, anon, or authenticated');
+  assert.ok(/ALTER TABLE public\.school_sequences ENABLE ROW LEVEL SECURITY/i.test(prodSql), 'school_sequences must enable RLS');
+  assert.ok(/REVOKE ALL ON TABLE public\.school_sequences FROM PUBLIC/i.test(prodSql), 'school_sequences must revoke PUBLIC privileges');
+
+  // Verify scripts/verify-rpc-security.js probeRole rejects open RPCs and passes when all return 403/42501
+  const { probeRole } = require('../scripts/verify-rpc-security');
+  const origFetch = global.fetch;
+  try {
+    global.fetch = async () => ({
+      status: 403,
+      async text() { return JSON.stringify({ code: '42501', message: 'permission denied for function' }); }
+    });
+    const deniedFailures = await probeRole('https://example.supabase.co', 'anon-key', 'anon-key', 'anon');
+    assert.strictEqual(deniedFailures, 0, 'probeRole must report 0 failures when all RPCs return 403/42501');
+
+    global.fetch = async (url) => ({
+      status: String(url).includes('next_certificate_number') ? 200 : 403,
+      async text() { return String(url).includes('next_certificate_number') ? '1' : JSON.stringify({ code: '42501' }); }
+    });
+    const openFailures = await probeRole('https://example.supabase.co', 'anon-key', 'anon-key', 'anon');
+    assert.strictEqual(openFailures, 1, 'probeRole must detect any RPC that is not denied');
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+// ============================================================================
+// TEST 39: CircuitBreaker Strict Single-Probe Lock in HALF_OPEN
+// ============================================================================
+test('39. CircuitBreaker enforces strict single-probe lock in HALF_OPEN and releases cleanly', async () => {
+  const { CircuitBreaker } = require('../lib/scale-engine');
+  const cb = new CircuitBreaker({ name: 'test-redis', failureThreshold: 2, resetTimeoutMs: 1000, probeTimeoutMs: 5000 });
+
+  assert.strictEqual(cb.canRequest(), true);
+  cb.recordFailure();
+  assert.strictEqual(cb.state, 'CLOSED');
+  cb.recordFailure();
+  assert.strictEqual(cb.state, 'OPEN');
+  assert.strictEqual(cb.canRequest(), false, 'Must reject while OPEN before resetTimeoutMs');
+
+  // Simulate resetTimeoutMs elapsed
+  cb.openedAt = Date.now() - 1500;
+
+  // First caller transitions OPEN -> HALF_OPEN and acquires single-probe lock
+  assert.strictEqual(cb.canRequest(), true, 'First probe after resetTimeoutMs must be allowed');
+  assert.strictEqual(cb.state, 'HALF_OPEN');
+  assert.strictEqual(cb.probeInFlight, true);
+
+  // 50 concurrent second callers MUST be rejected while first probe is in flight
+  for (let i = 0; i < 50; i++) {
+    assert.strictEqual(cb.canRequest(), false, `Concurrent HALF_OPEN caller #${i + 2} must be blocked by single-probe lock`);
+  }
+
+  // Releasing probe cleanly without success/failure allows the next single probe
+  cb.releaseProbe();
+  assert.strictEqual(cb.probeInFlight, false);
+  assert.strictEqual(cb.canRequest(), true, 'After releaseProbe(), a new single probe may proceed');
+  assert.strictEqual(cb.canRequest(), false, 'Second caller after re-acquiring probe must still be blocked');
+
+  // Probe failure immediately re-opens circuit and clears probeInFlight
+  cb.recordFailure();
+  assert.strictEqual(cb.state, 'OPEN');
+  assert.strictEqual(cb.probeInFlight, false);
+
+  // Probe success closes circuit and clears probeInFlight
+  cb.openedAt = Date.now() - 1500;
+  assert.strictEqual(cb.canRequest(), true);
+  assert.strictEqual(cb.state, 'HALF_OPEN');
+  cb.recordSuccess();
+  assert.strictEqual(cb.state, 'CLOSED');
+  assert.strictEqual(cb.failures, 0);
+  assert.strictEqual(cb.probeInFlight, false);
+});
+
+// ============================================================================
+// TEST 40: Distributed Cross-Instance Session Revocation & Redis-Outage Fail-Safe
+// ============================================================================
+test('40. Distributed Redis revocation invalidates cached sessions across instances and bypasses cache on Redis outage', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+
+  const origFetch = global.fetch;
+  const origUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const origTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const redisStore = new Map();
+  let redisOnline = true;
+  let dbSessionExists = true;
+  let dbQueries = 0;
+
+  const mockDb = {
+    from(table) {
+      return {
+        select() { return this; },
+        eq() { return this; },
+        gt() { return this; },
+        async maybeSingle() {
+          if (table === 'login_sessions') {
+            dbQueries += 1;
+            if (!dbSessionExists) return { data: null, error: null };
+            return { data: { user_id: 'u-dist-1', expires_at: new Date(Date.now() + 60000).toISOString() }, error: null };
+          }
+          return { data: { id: 'u-dist-1', school_id: 's-dist-1', role: 'principal', login_id: 'P1', email: 'p@school.edu', full_name: 'Principal', active: true }, error: null };
+        }
+      };
+    }
+  };
+
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.local';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+    global.fetch = async (url, init) => {
+      if (!redisOnline) throw new Error('ECONNREFUSED');
+      const cmds = JSON.parse(init.body || '[]');
+      const out = cmds.map(cmd => {
+        const op = String(cmd[0]).toUpperCase();
+        if (op === 'SET') { redisStore.set(cmd[1], String(cmd[2])); return { result: 'OK' }; }
+        if (op === 'MGET') { return { result: cmd.slice(1).map(k => redisStore.has(k) ? redisStore.get(k) : null) }; }
+        return { result: 'OK' };
+      });
+      return { ok: true, status: 200, async json() { return out; } };
+    };
+
+    const rawToken = 'B'.repeat(40);
+    const fakeReq = { headers: { cookie: `arixschool_session=${rawToken}` } };
+
+    // Populate Instance B's local session cache
+    const u1 = await sec.getSessionUser(fakeReq, mockDb);
+    assert.ok(u1 && u1.id === 'u-dist-1');
+    assert.strictEqual(dbQueries, 1);
+
+    // Second call hits local cache + Redis MGET (no revocation -> 0 new DB queries)
+    const u2 = await sec.getSessionUser(fakeReq, mockDb);
+    assert.ok(u2 && u2.id === 'u-dist-1');
+    assert.strictEqual(dbQueries, 1);
+
+    // Simulate ANOTHER Vercel instance revoking user sessions in Redis + DB (without touching our local cache!)
+    dbSessionExists = false;
+    const revUsrKey = `arixschool:rev:usr:${sec.keyHash('usr:u-dist-1')}`;
+    redisStore.set(revUsrKey, String(Date.now() + 10));
+
+    // Our instance MUST detect the Redis revocation marker immediately and return null!
+    const u3 = await sec.getSessionUser(fakeReq, mockDb);
+    assert.strictEqual(u3, null, 'Cross-instance Redis revocation must immediately reject locally cached session');
+    assert.strictEqual(dbQueries, 2);
+
+    // Re-enable session, warm cache, then simulate Redis outage -> must NOT trust local session cache
+    dbSessionExists = true;
+    redisStore.clear();
+    const u4 = await sec.getSessionUser(fakeReq, mockDb);
+    assert.ok(u4 && u4.id === 'u-dist-1');
+    assert.strictEqual(dbQueries, 3);
+
+    redisOnline = false;
+    dbSessionExists = false; // Revoked in DB while Redis is down
+    const u5 = await sec.getSessionUser(fakeReq, mockDb);
+    assert.strictEqual(u5, null, 'During Redis outage, cached session must be bypassed and verified fresh against DB');
+    assert.strictEqual(dbQueries, 4);
+  } finally {
+    global.fetch = origFetch;
+    if (origUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL; else process.env.UPSTASH_REDIS_REST_URL = origUrl;
+    if (origTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN; else process.env.UPSTASH_REDIS_REST_TOKEN = origTok;
+    sec.resetSecurityCaches();
+  }
+});
+
+// ============================================================================
+// TEST 41: Deliberate Degraded Rate-Limit Security Policy & Mode Distinction
+// ============================================================================
+test('41. rateLimit distinguishes distributed vs local-degraded vs local-fallback and fails closed on auth-critical in production', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+
+  const origFetch = global.fetch;
+  const origUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const origTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origLoginFailClosed = process.env.AUTH_LOGIN_FAIL_CLOSED;
+
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.local';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+    process.env.NODE_ENV = 'production';
+
+    // 1. Healthy Upstash -> mode='distributed', distributed=true
+    let redisCount = 0;
+    global.fetch = async (url) => {
+      if (String(url).includes('/pipeline')) {
+        redisCount += 1;
+        return { ok: true, status: 200, async json() { return [{ result: redisCount }, { result: 60000 }]; } };
+      }
+      return { ok: true, status: 200, async json() { return { result: 1 }; } };
+    };
+    const dist = await sec.rateLimit('test:dist:key', 10, 60, { tier: 'auth-critical' });
+    assert.strictEqual(dist.mode, 'distributed');
+    assert.strictEqual(dist.distributed, true);
+    assert.strictEqual(dist.degraded, false);
+
+    // 2. Simulate Upstash outage
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+
+    // 2a. auth-critical in production MUST fail closed with 503 RATE_LIMIT_DEGRADED
+    let critErr = null;
+    try {
+      await sec.rateLimit('test:crit:otp', 6, 900, { tier: 'auth-critical' });
+    } catch (e) { critErr = e; }
+    assert.ok(critErr && critErr.status === 503 && critErr.code === 'RATE_LIMIT_DEGRADED', 'auth-critical must fail closed with 503 on Redis outage in production');
+
+    // 2b. auth-login tightens cap to 25% (8 -> 2) and reports mode='local-degraded'
+    const login1 = await sec.rateLimit('test:login:user1', 8, 900, { tier: 'auth-login' });
+    assert.strictEqual(login1.mode, 'local-degraded');
+    assert.strictEqual(login1.distributed, false);
+    assert.strictEqual(login1.degraded, true);
+    assert.strictEqual(login1.effectiveMax, 2);
+    await sec.rateLimit('test:login:user1', 8, 900, { tier: 'auth-login' });
+    let loginBlocked = null;
+    try {
+      await sec.rateLimit('test:login:user1', 8, 900, { tier: 'auth-login' });
+    } catch (e) { loginBlocked = e; }
+    assert.ok(loginBlocked && loginBlocked.status === 429, '3rd login attempt must be blocked under 25% degraded cap (effectiveMax=2)');
+
+    // 2c. AUTH_LOGIN_FAIL_CLOSED=1 forces auth-login to fail closed with 503
+    process.env.AUTH_LOGIN_FAIL_CLOSED = '1';
+    let loginFailClosed = null;
+    try {
+      await sec.rateLimit('test:login:user2', 8, 900, { tier: 'auth-login' });
+    } catch (e) { loginFailClosed = e; }
+    assert.ok(loginFailClosed && loginFailClosed.status === 503 && loginFailClosed.code === 'RATE_LIMIT_DEGRADED');
+    delete process.env.AUTH_LOGIN_FAIL_CLOSED;
+
+    // 2d. standard tier degrades gracefully with mode='local-fallback'
+    const std = await sec.rateLimit('test:std:read', 100, 60, { tier: 'standard' });
+    assert.strictEqual(std.mode, 'local-fallback');
+    assert.strictEqual(std.distributed, false);
+    assert.strictEqual(std.degraded, true);
+    assert.strictEqual(std.effectiveMax, 100);
+  } finally {
+    global.fetch = origFetch;
+    if (origUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL; else process.env.UPSTASH_REDIS_REST_URL = origUrl;
+    if (origTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN; else process.env.UPSTASH_REDIS_REST_TOKEN = origTok;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = origNodeEnv;
+    if (origLoginFailClosed === undefined) delete process.env.AUTH_LOGIN_FAIL_CLOSED; else process.env.AUTH_LOGIN_FAIL_CLOSED = origLoginFailClosed;
+    sec.resetSecurityCaches();
+  }
+});
+
+// ============================================================================
+// TEST 42: Distributed School Read-Cache Epoch Invalidation
+// ============================================================================
+test('42. bumpSchoolReadEpoch invalidates school read cache keys across instances via Redis', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+
+  const origFetch = global.fetch;
+  const origUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const origTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const redisStore = new Map();
+
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.local';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+    global.fetch = async (url, init) => {
+      const cmds = JSON.parse(init.body || '[]');
+      const out = cmds.map(cmd => {
+        const op = String(cmd[0]).toUpperCase();
+        if (op === 'GET') return { result: redisStore.has(cmd[1]) ? redisStore.get(cmd[1]) : null };
+        if (op === 'INCR') {
+          const next = (Number(redisStore.get(cmd[1]) || 0) + 1);
+          redisStore.set(cmd[1], String(next));
+          return { result: next };
+        }
+        return { result: 1 };
+      });
+      return { ok: true, status: 200, async json() { return out; } };
+    };
+
+    const e0 = await sec.getSchoolReadEpoch('school-epoch-1');
+    assert.strictEqual(e0, '0');
+    const e1 = await sec.bumpSchoolReadEpoch('school-epoch-1');
+    assert.strictEqual(e1, '1');
+    const eRead = await sec.getSchoolReadEpoch('school-epoch-1');
+    assert.strictEqual(eRead, '1', 'All instances reading school epoch must see bumped version 1');
+  } finally {
+    global.fetch = origFetch;
+    if (origUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL; else process.env.UPSTASH_REDIS_REST_URL = origUrl;
+    if (origTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN; else process.env.UPSTASH_REDIS_REST_TOKEN = origTok;
+    sec.resetSecurityCaches();
+  }
+});
+
 // Runner
 // ============================================================================
 (async () => {

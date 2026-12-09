@@ -752,6 +752,7 @@ for (let i = 0;
 // One database transaction rotates the entire class or none of it.
 const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch', { p_school_id:user.school_id, p_class_id: classId, p_credentials: hashedRows });
  if (error || !rotated || rotated.ok !== true || Number(rotated.count) !== ids.length) throw new Error('credential rotation failed');
+ await Promise.all(ids.map(sid => invalidateUserSessions(sid)));
  await audit(db, user, 'student_credentials_rotated', 'class', classId, { count: credentials.length });
  return json(res, 200, { ok: true, credentials });
  } if (action === 'promote_class') { requireUser(user, ['principal']);
@@ -770,6 +771,7 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  if (!activeIds.length) fail(400, 'The selected class has no active students to promote.');
  if (archive) { const { data: archived, error } = await db.rpc('archive_student_class', { p_school_id: user.school_id,p_class_id: fromClassId });
  if (error || !archived || archived.ok !== true || Number(archived.count) !== activeIds.length) throw new Error('student archive failed');
+ await Promise.all(activeIds.map(sid => invalidateUserSessions(sid)));
  await audit(db, user, 'students_archived', 'class', fromClassId, { count: activeIds.length, className:`${source.name}${source.section ? ` · ${source.section}` : ''}` });
  return json(res, 200, { ok: true, archived: activeIds.length, className:`${source.name}${source.section ? ` · ${source.section}` : ''}` });
  } const moving = profiles.filter(p => activeIds.includes(p.user_id));
@@ -1150,16 +1152,16 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  ]);
  await db.from('student_profiles').delete().eq('user_id', studentId).eq('school_id', user.school_id);
  await db.from('school_users').delete().eq('id', studentId).eq('school_id', user.school_id).eq('role', 'student');
- invalidateUserSessions(studentId);
+ await invalidateUserSessions(studentId);
  await audit(db, user, 'student_deleted', 'student', studentId, { loginId: target.login_id });
  return json(res, 200, { ok: true, message: 'Student deleted.' });
- } if (action === 'principal_delete_school') { requireUser(user, ['principal']); await rateLimit(`delete-school:user:${user.id}`, 3, 3600);
+ } if (action === 'principal_delete_school') { requireUser(user, ['principal']); await rateLimit(`delete-school:user:${user.id}`, 3, 3600, { tier: 'auth-login' });
  const code = textField(body.confirmSchoolCode, 'School ID', 2, 50);
  const school = await queryOne(db.from('schools').select('id, school_code').eq('id',user.school_id).single(), 'school check');
  if (!school || school.school_code !== code) fail(400, 'The school ID does not match.');
  await audit(db, user, 'school_deleted', 'school', user.school_id, { schoolCode: school.school_code });
  await db.from('schools').delete().eq('id', user.school_id);
- invalidateSchoolCache(user.school_id);
+ await invalidateSchoolCache(user.school_id);
  await destroySession(req, res, db);
  return json(res, 200, { ok: true, message: 'School deleted.' });
  } if (action === 'list_teachers') { requireUser(user, ['principal']);

@@ -1,14 +1,17 @@
 {
   "name": "arixschool",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "Role-scoped school records, attendance, assessments and learning analytics.",
   "engines": {
     "node": ">=18.x"
   },
   "scripts": {
-    "check": "node --check api/auth.js && node --check api/access.js && node --check api/backend.js && node --check api/modules.js && node --check api/v2.js && node --check api/cron.js && node --check lib/scale-engine.js && node --check lib/security.js && node --check lib/notifications.js && node --check lib/visibility.js && node --check lib/xlsx.js && node --check lib/reminders.js && node --check lib/storage-optimizer.js && node --check assets/prefs.js && node --check assets/client.js && node --check assets/principal.js && node --check assets/teacher.js && node --check assets/teacher-guard.js && node --check assets/student.js && node --check assets/parent.js && node --check assets/admin.js && node --check assets/analytics.js && node --check assets/modules.js && node --check assets/access.js && node --check assets/mobile-shell.js && node --check sw.js && node --check assets/report-card.js && node --check assets/v2.js",
-    "test": "node tests/run-tests.js"
+    "check": "node --check api/auth.js && node --check api/access.js && node --check api/backend.js && node --check api/modules.js && node --check api/v2.js && node --check api/cron.js && node --check lib/scale-engine.js && node --check lib/security.js && node --check lib/notifications.js && node --check lib/visibility.js && node --check lib/xlsx.js && node --check lib/reminders.js && node --check lib/storage-optimizer.js && node --check assets/prefs.js && node --check assets/client.js && node --check assets/principal.js && node --check assets/teacher.js && node --check assets/teacher-guard.js && node --check assets/student.js && node --check assets/parent.js && node --check assets/admin.js && node --check assets/analytics.js && node --check assets/modules.js && node --check assets/access.js && node --check assets/mobile-shell.js && node --check sw.js && node --check assets/report-card.js && node --check assets/v2.js && node --check tests/run-tests.js && node --check tests/load-test.js && node --check scripts/verify-rpc-security.js",
+    "test": "node tests/run-tests.js",
+    "loadtest:local": "node tests/load-test.js --local",
+    "loadtest": "node tests/load-test.js",
+    "verify:rpc": "node scripts/verify-rpc-security.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.76.1"

@@ -63,8 +63,8 @@ async function sendOtp(email, name, code, kind) {
 async function requestCode(db, body, ip, purpose) {
   ensureMailConfigured();
   const email = validEmail(body.email);
-  await rateLimit(`access:request:${purpose}:ip:${ip}`, 60, 900);
-  await rateLimit(`access:request:${purpose}:email:${email}`, 3, 3600);
+  await rateLimit(`access:request:${purpose}:ip:${ip}`, 60, 900, { tier: 'auth-critical' });
+  await rateLimit(`access:request:${purpose}:email:${email}`, 3, 3600, { tier: 'auth-critical' });
   const generic = 'If this email belongs to an eligible ArixSchool account, a one-time code may arrive shortly. Check your inbox and spam folder, or contact your school administrator if nothing arrives.';
 
   // Throttled sweep keeps table bounded without write-lock storms under burst load
@@ -114,7 +114,7 @@ async function requestCode(db, body, ip, purpose) {
 }
 
 async function completeReset(db, body, ip) {
-  await rateLimit(`access:reset:complete:ip:${ip}`, 80, 900);
+  await rateLimit(`access:reset:complete:ip:${ip}`, 80, 900, { tier: 'auth-critical' });
   const challengeId = textField(body.challengeId, 'Verification session', 36, 36);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)) {
     fail(400, 'Verification session is invalid. Request a new code.');
@@ -124,7 +124,7 @@ async function completeReset(db, body, ip) {
   if (!strongPassword(body.newPassword)) {
     fail(400, 'Use 14–128 characters with uppercase, lowercase, a number and a symbol; avoid spaces.');
   }
-  await rateLimit(`access:reset:challenge:${challengeId}`, 6, 900);
+  await rateLimit(`access:reset:challenge:${challengeId}`, 6, 900, { tier: 'auth-critical' });
   const challenge = await db
     .from('school_access_challenges')
     .select('id,user_id,email,expires_at,attempts,consumed_at,purpose')
@@ -153,19 +153,19 @@ async function completeReset(db, body, ip) {
     if (data?.error === 'invalid_code') fail(400, 'That code is incorrect. Check your email and try again.');
     fail(400, 'The code is invalid or expired. Request a new code.');
   }
-  invalidateUserSessions(challenge.data.user_id);
+  await invalidateUserSessions(challenge.data.user_id);
   return { ok: true, message: 'Password reset successfully. All existing sessions were signed out; sign in with the new password.' };
 }
 
 async function completeEmailLogin(req, res, db, body, ip) {
-  await rateLimit(`access:email-login:complete:ip:${ip}`, 80, 900);
+  await rateLimit(`access:email-login:complete:ip:${ip}`, 80, 900, { tier: 'auth-critical' });
   const challengeId = textField(body.challengeId, 'Verification session', 36, 36);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId)) {
     fail(400, 'Verification session is invalid. Request a new code.');
   }
   const code = String(body.code || '').trim();
   if (!/^\d{4}$/.test(code)) fail(400, 'Enter the four-digit code from the email.');
-  await rateLimit(`access:email-login:challenge:${challengeId}`, 6, 900);
+  await rateLimit(`access:email-login:challenge:${challengeId}`, 6, 900, { tier: 'auth-critical' });
   const { data, error } = await db.rpc('consume_school_email_login_code', {
     p_challenge_id: challengeId,
     p_code_hash: codeHash(challengeId, code)
