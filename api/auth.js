@@ -1,6 +1,6 @@
 'use strict';
  const crypto = require('node:crypto');
- const { HttpError, fail, getEnv, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin, clientIp, rateLimit, hashPassword, verifyPassword, randomId, codeHash, createSession, destroySession, getSessionUser, audit, sendError, textField } = require('../lib/security');
+ const { HttpError, fail, getEnv, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin, clientIp, rateLimit, hashPassword, verifyPassword, randomId, codeHash, createSession, destroySession, destroyAllUserSessions, getSessionUser, audit, sendError, textField } = require('../lib/security');
  function strongPassword(value) { if (typeof value !== 'string' || value.length < 14 || value.length > 128) return false;
  if (/\s/.test(value)) return false;
  let classes = 0;
@@ -93,19 +93,25 @@
  await createSession(req, res, db, user.id);
  await audit(db, user, 'login', 'session', null, {});
  return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name } });
- } if (action === 'me') { const user = await getSessionUser(req, db);
+ } if (action === 'me') { await rateLimit(`auth:me:ip:${ip}`, 120, 60);
+ const user = await getSessionUser(req, db);
  if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
  const [{ data: school, error: schoolError }, { data: profile }] = await Promise.all([
    db.from('schools').select('id,school_code,name,created_at').eq('id', user.school_id).maybeSingle(),
-   user.role === 'student' ? db.from('student_profiles').select('class_id,address,mobile,house,date_of_birth').eq('user_id', user.id).maybeSingle().catch(() => ({ data: null })) : Promise.resolve({ data: null })
+   user.role === 'student' ? Promise.resolve(db.from('student_profiles').select('class_id,address,mobile,house,date_of_birth').eq('user_id', user.id).maybeSingle()).catch(() => ({ data: null })) : Promise.resolve({ data: null })
  ]);
  if (schoolError) { console.error('[ArixSchool auth] school lookup failed:', schoolError.code || schoolError.message); throw new Error('profile lookup failed'); }
  if (!school) { try { await destroySession(req, res, db); } catch {} fail(401, 'Please sign in again.', 'AUTH_REQUIRED'); }
  return json(res, 200, { ok: true, user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name, createdAt: user.created_at }, school, studentProfile: profile || null });
- } if (action === 'logout') { const user = await getSessionUser(req, db).catch(() => null);
+ } if (action === 'logout') { await rateLimit(`auth:logout:ip:${ip}`, 60, 60); const user = await getSessionUser(req, db).catch(() => null);
  await destroySession(req, res, db);
  if (user) await audit(db, user, 'logout', 'session', null, {});
  return json(res, 200, { ok: true });
+ } if (action === 'logout_all') { await rateLimit(`auth:logout-all:ip:${ip}`, 20, 300); const user = await getSessionUser(req, db);
+ if (!user) fail(401, 'Please sign in to continue.', 'AUTH_REQUIRED');
+ await destroyAllUserSessions(req, res, db, user.id);
+ await audit(db, user, 'logout_all_sessions', 'session', null, {});
+ return json(res, 200, { ok: true, message: 'Signed out from all devices.' });
  } fail(400, 'Unknown authentication action.');
  } module.exports = async function authHandler(req, res) { try { return await handle(req, res);
  } catch (error) { return sendError(res, error);

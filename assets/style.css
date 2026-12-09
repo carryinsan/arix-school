@@ -93,3 +93,59 @@
   .modal-backdrop{align-items:flex-end;padding:0}
   .modal{width:100%;max-height:88dvh;border-radius:22px 22px 0 0;padding:20px 16px calc(20px + env(safe-area-inset-bottom,0px))}
 }
+
+/* ---- Production Polish: Accessibility, Offline Resilience & Report Card Studio ---- */
+body.modal-open{overflow:hidden}
+:is(button,a,input,select,textarea,summary):focus-visible{outline:2.5px solid rgba(49,92,245,.55);outline-offset:2px}
+.btn:active:not(:disabled){transform:translateY(0)}
+.card{transition:border-color .18s ease,box-shadow .18s ease}
+.offline-banner{position:fixed;top:0;left:0;right:0;z-index:10050;background:#9f2d3b;color:#fff;text-align:center;padding:9px 16px;font:700 12.5px/1.35 'DM Sans',sans-serif;box-shadow:0 4px 16px rgba(159,45,59,.28)}
+
+/* Report Card Studio Modal */
+.rc-studio-group{display:flex;flex-direction:column;gap:7px}
+.rc-studio-label{font-size:12px;font-weight:800;color:#2b3a52;letter-spacing:.01em}
+.rc-seg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.rc-seg.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.rc-seg-opt{position:relative;display:block;cursor:pointer}
+.rc-seg-opt input{position:absolute;opacity:0;pointer-events:none}
+.rc-seg-opt span{display:flex;flex-direction:column;gap:2px;padding:11px 12px;border:1.5px solid #dce3ee;border-radius:12px;background:#fafcff;transition:border-color .15s,background .15s,box-shadow .15s}
+.rc-seg-opt span strong{font:800 13px/1.25 Manrope,'DM Sans',sans-serif;color:var(--ink)}
+.rc-seg-opt span small{font-size:11px;color:var(--muted);line-height:1.3}
+.rc-seg-opt:hover span{border-color:#b2c4ff;background:#f4f7ff}
+.rc-seg-opt input:checked + span{border-color:var(--blue);background:#eef2ff;box-shadow:0 0 0 3px rgba(49,92,245,.12)}
+.rc-seg-opt input:checked + span strong{color:#1d42cc}
+.rc-seg-opt input:focus-visible + span{outline:2.5px solid rgba(49,92,245,.55);outline-offset:2px}
+.rc-studio-checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:12px;border-radius:12px;background:#f7f9fd;border:1px solid var(--line)}
+.rc-studio-checks label{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:#2c3b52;cursor:pointer}
+.rc-studio-checks input[type="checkbox"]{width:16px;height:16px;accent-color:var(--blue);flex-shrink:0}
+.rc-advanced{border:1px solid var(--line);border-radius:12px;padding:10px 13px;background:#fff}
+.rc-advanced summary{cursor:pointer;font-size:12.5px;font-weight:700;color:#315cf5;list-style:none}
+.rc-advanced summary::-webkit-details-marker{display:none}
+.rc-advanced[open] summary{margin-bottom:4px}
+
+@media(max-width:680px){
+  .rc-seg,.rc-seg.three,.rc-studio-checks{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
+
+/* Production UI Upgrades: Quick Jump, Notification Toolbar & Keyboard Hints */
+.notif-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+.notif-toolbar-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.quick-jump-btn{display:inline-flex;align-items:center;justify-content:center}
+.quick-jump-wrap{display:flex;flex-direction:column;gap:12px}
+.quick-jump-input{width:100%;padding:11px 14px;border:1px solid #d7dfec;border-radius:11px;font-size:14px;background:#f8fafd;color:#142033}
+.quick-jump-input:focus{outline:none;border-color:#315cf5;background:#fff;box-shadow:0 0 0 3px rgba(49,92,245,.12)}
+.quick-jump-list{display:flex;flex-direction:column;gap:6px;max-height:360px;overflow-y:auto}
+.quick-jump-item{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:10px 13px;border:1px solid #e6ebf4;border-radius:10px;background:#fff;cursor:pointer;transition:border-color .15s ease,background .15s ease,transform .12s ease}
+.quick-jump-item:hover,.quick-jump-item:focus-visible{border-color:#315cf5;background:#f4f7ff;outline:none;transform:translateY(-1px)}
+.quick-jump-item strong{font-size:13.5px;color:#142033}
+.quick-jump-item span{font-size:12px;color:#64748b}
+.sidebar-bottom kbd{display:inline-block;padding:1px 5px;border:1px solid #cfd8e8;border-radius:5px;background:#f7f9fc;font-family:inherit;font-size:10px;font-weight:700;color:#475569}
+.toast{cursor:pointer;transition:opacity .22s ease,transform .22s ease}
+
+/* Final Production UI Polish: Live Attendance Tally & Quick Jump Active State */
+.att-live-tally{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 12px;padding:9px 12px;border:1px solid var(--line);border-radius:12px;background:#fafcff}
+.quick-jump-item.qj-active{border-color:#315cf5;background:#eef3ff;box-shadow:0 0 0 2px rgba(49,92,245,.12)}
+.table-wrap thead th{position:sticky;top:0;z-index:2}

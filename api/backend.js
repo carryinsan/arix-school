@@ -1,7 +1,7 @@
 'use strict';
  const { inflateRawSync } = require('node:zlib');
- const { fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin, clientIp, rateLimit, hashPassword, randomId, randomPassword, getSessionUser, destroySession, requireUser, textField, validUuid, audit, sendError } = require('../lib/security');
- const { notifyStudentsAndParents, notifyClass, safeText } = require('../lib/notifications');
+ const { fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin, clientIp, rateLimit, hashPassword, randomId, randomPassword, transcriptSignature, getSessionUser, destroySession, requireUser, textField, validUuid, strictIsoDateTime, audit, sendError } = require('../lib/security');
+ const { notifyStudentsAndParents, notifyClass, notifyUsers, notifyRoles, notifyClassTeachers, safeText } = require('../lib/notifications');
  function ensureUuid(value, label) { if (!validUuid(value)) fail(400, `${label} is invalid.`);
  return value;
  } function dateValue(value, label = 'Date', optional = false) { if (optional && (value === undefined || value === null || value === '')) return null;
@@ -446,7 +446,8 @@ function xlsxRows(buffer) { const files = zipFileEntries(buffer);
  const isPrincipal = user.role === 'principal';
  const [classCount, teacherCount, studentCount, assessmentCount, attendanceCount, presentCount, classes] =await Promise.all([ isPrincipal ? db.from('school_classes').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id) : Promise.resolve({ count: classIds.length, error: null }), isPrincipal ? db.from('school_users').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id).eq('role', 'teacher') : Promise.resolve({ count: null, error: null }), (isPrincipal ? db.from('school_users').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id).eq('role', 'student') : (classIds.length ? db.from('student_profiles').select('user_id', { count: 'exact', head: true }).eq('school_id', user.school_id).in('class_id', classIds) : Promise.resolve({ count: 0, error: null }))), (isPrincipal ? db.from('assessments').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id) : (classIds.length ? db.from('assessments').select('id', { count: 'exact', head: true}).eq('school_id', user.school_id).in('class_id', classIds) : Promise.resolve({ count: 0, error: null }))), (classIds.length ? db.from('attendance').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id).eq('attendance_date', new Date().toISOString().slice(0,10)).in('class_id', classIds) :Promise.resolve({ count: 0, error: null })), (classIds.length ? db.from('attendance').select('id', { count: 'exact', head: true }).eq('school_id',user.school_id).eq('attendance_date', new Date().toISOString().slice(0,10)).eq('status','present').in('class_id', classIds) : Promise.resolve({ count:0, error: null })), listClasses(db, user) ]);
  for (const r of [classCount, teacherCount, studentCount, assessmentCount, attendanceCount, presentCount]) if (r.error) throw new Error('dashboard count failed');
- return { school, role: user.role, counts: { classes: classCount.count ?? 0, teachers: teacherCount.count ??null, students: studentCount.count ?? 0, assessments: assessmentCount.count ?? 0, todayMarked:attendanceCount.count ?? 0, todayPresent: presentCount.count ?? 0 }, classes };
+ const staffUnread = await Promise.resolve(db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false)).then(r => r.count || 0).catch(() => 0);
+ return { school, role: user.role, counts: { classes: classCount.count ?? 0, teachers: teacherCount.count ??null, students: studentCount.count ?? 0, assessments: assessmentCount.count ?? 0, todayMarked:attendanceCount.count ?? 0, todayPresent: presentCount.count ?? 0, unreadNotifications: staffUnread }, classes };
  } async function records(db, user, body) {
  requireUser(user, ['principal', 'teacher', 'student', 'parent']);
  let classId = body.classId ? ensureUuid(body.classId, 'Class') : null;
@@ -540,7 +541,7 @@ const linkedParents = parentsByStudent.get(stuId) || [];
  assertOrigin(req);
  assertSecrets();
  const body = await parseBody(req);
- const action = String(body.action || '');
+ const action = textField(body.action, 'Action', 1, 60);
  const db = getClient();
  await rateLimit(`backend:ip:${clientIp(req)}`, 180, 60);
  const user = await getSessionUser(req, db);
@@ -645,7 +646,7 @@ const credentials = new Array(prepared.length);
  fail(409, 'The roster could not be imported safely. No students were imported.');
  } await audit(db, user, 'student_roster_import_batch', 'school', user.school_id, { count:credentials.length });
  return json(res, 201, { ok: true, credentials, imported: credentials.length });
- } if (action === 'rotate_student_credentials') { requireUser(user, ['principal','teacher']);
+ } if (action === 'rotate_student_credentials') { requireUser(user, ['principal','teacher']); await rateLimit(`rotate-creds:user:${user.id}`, 30, 3600);
  await rateLimit(`credentials:rotate:user:${user.id}`, 30, 3600);
  const classId = ensureUuid(body.classId, 'Class');
  await assertCanTeachClass(db, user, classId, null, user.role === 'teacher');
@@ -740,23 +741,167 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  } catch { fail(502, 'AI remark unavailable. Please try again.', 'AI_REMARK_UNAVAILABLE');
  } await audit(db, user, 'ai_remark_generated', 'student', studentId, { attendanceRecords: attendance.length, scoreRecords: recentScores.length });
  return json(res, 200, { ok: true, note });
- } if (action === 'report_card_data') { requireUser(user, ['principal']);
- await rateLimit(`report-cards:user:${user.id}`, 20, 3600);
- const classId = ensureUuid(body.classId, 'Class');
- await classExists(db, user, classId);
- const students = await listStudents(db, user, classId);
- if (!students.length) fail(400, 'There are no students in the selected class.');
- const inClass = (table, select, orderColumn, maxRows = 20000) => () => { let q = db.from(table).select(select).eq('school_id', user.school_id).eq('class_id', classId);
- if (orderColumn) q = q.order(orderColumn, { ascending: false }).order('id', { ascending: true });
- return q;
+ } if (action === 'report_card_data') {
+ requireUser(user, ['principal', 'teacher', 'student', 'parent']);
+ await rateLimit(`report-cards:user:${user.id}`, 60, 3600);
+ let requestedStudentId = body.studentId ? ensureUuid(body.studentId, 'Student') : null;
+ if (user.role === 'student') {
+   requestedStudentId = user.id;
+ } else if (user.role === 'parent') {
+   const linkedIds = await linkedParentStudentIds(db, user);
+   if (!linkedIds.length) fail(403, 'No linked student accounts were found.');
+   if (!requestedStudentId) requestedStudentId = linkedIds[0];
+   if (!linkedIds.includes(requestedStudentId)) fail(403, 'You can only view report cards for your linked children.');
+ }
+ const assessmentFilterRaw = String(body.assessmentType || 'both').trim().toLowerCase();
+ if (!['both', 'exam', 'test'].includes(assessmentFilterRaw)) fail(400, 'Assessment filter must be both, exam, or test.');
+ const fromDate = dateValue(body.from, 'Start date', true);
+ const toDate = dateValue(body.to, 'End date', true);
+ if (fromDate && toDate && fromDate > toDate) fail(400, 'Start date cannot be after end date.');
+ let classId = body.classId ? ensureUuid(body.classId, 'Class') : null;
+ if (requestedStudentId && !classId) {
+   const stuProfile = await queryOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', requestedStudentId).maybeSingle(), 'report-card student profile');
+   if (!stuProfile || !stuProfile.class_id) fail(404, 'Student class record was not found.');
+   classId = stuProfile.class_id;
+ }
+ if (!classId) fail(400, 'Choose a class or student to generate report cards.');
+ const clsRow = await assertClassRead(db, user, classId);
+ const allClassStudents = await listStudents(db, user, classId);
+ if (!allClassStudents.length) fail(400, 'There are no students in the selected class.');
+ const targetStudents = requestedStudentId ? allClassStudents.filter(s => s.id === requestedStudentId) : allClassStudents;
+ if (!targetStudents.length) fail(404, 'The selected student was not found in this class.');
+ const inClass = (table, select, orderColumn, maxRows = 20000) => () => {
+   let q = db.from(table).select(select).eq('school_id', user.school_id).eq('class_id', classId);
+   if (orderColumn) q = q.order(orderColumn, { ascending: false }).order('id', { ascending: true });
+   return q;
  };
- const [attendance, assessments, scores, remarks] = await Promise.all([ queryAllPages(inClass('attendance','id,class_id,student_id,attendance_date,status,remarks,marked_by,created_at', 'attendance_date', 50000),'attendance records', 50000), queryAllPages(inClass('assessments','id,class_id,subject_id,assessment_type,name,assessment_date,total_marks,created_by,created_at','assessment_date', 10000), 'assessment records', 10000), queryAllPages(inClass('assessment_scores','id,class_id,assessment_id,student_id,obtained_marks,score_remarks,recorded_by,created_at', 'created_at',20000), 'score records', 20000), queryAllPages(inClass('student_remarks','id,class_id,student_id,category,note,assessment_id,created_by,created_at', 'created_at', 10000), 'remark records', 10000) ]);
- const subjectIds = [...new Set(assessments.map(a => a.subject_id))];
- const subjects = subjectIds.length ? await queryRows(db.from('school_subjects').select('id,name').eq('school_id', user.school_id).in('id',subjectIds).limit(1000), 'report-card subject labels') : [];
+ const [schoolRow, classTeachersRows, allAttendance, allAssessments, allScores, allRemarks] = await Promise.all([
+   queryOne(db.from('schools').select('id,name,school_code').eq('id', user.school_id).maybeSingle(), 'report-card school'),
+   queryRows(db.from('teacher_class_assignments').select('teacher_id').eq('school_id', user.school_id).eq('class_id', classId).limit(50), 'report-card class teachers'),
+   queryAllPages(inClass('attendance', 'id,class_id,student_id,attendance_date,status,remarks,marked_by,created_at', 'attendance_date', 50000), 'attendance records', 50000),
+   queryAllPages(inClass('assessments', 'id,class_id,subject_id,assessment_type,name,assessment_date,total_marks,created_by,created_at', 'assessment_date', 10000), 'assessment records', 10000),
+   queryAllPages(inClass('assessment_scores', 'id,class_id,assessment_id,student_id,obtained_marks,score_remarks,recorded_by,created_at', 'created_at', 20000), 'score records', 20000),
+   queryAllPages(inClass('student_remarks', 'id,class_id,student_id,category,note,assessment_id,created_by,created_at', 'created_at', 10000), 'remark records', 10000)
+ ]);
+ const teacherIds = [...new Set(classTeachersRows.map(r => r.teacher_id).filter(Boolean))];
+ const subjectIds = [...new Set(allAssessments.map(a => a.subject_id).filter(Boolean))];
+ const [teacherUsers, subjects] = await Promise.all([
+   teacherIds.length ? queryRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).in('id', teacherIds).limit(50), 'report-card teacher names') : Promise.resolve([]),
+   subjectIds.length ? queryRows(db.from('school_subjects').select('id,name').eq('school_id', user.school_id).in('id', subjectIds).limit(1000), 'report-card subject labels') : Promise.resolve([])
+ ]);
  const subjectById = new Map(subjects.map(x => [x.id, x.name]));
- const assessmentById = new Map(assessments.map(a => [a.id, { ...a, subject: subjectById.get(a.subject_id) || 'Subject' }]));
- const nameById = new Map(students.map(x => [x.id, x.full_name]));
- return json(res, 200, { ok: true, data: { students, attendance: attendance.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student' })), assessments: assessments.map(a => ({ ...a, subject: subjectById.get(a.subject_id) || 'Subject' })), scores: scores.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment:assessmentById.get(x.assessment_id) || null })), remarks: remarks.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment:x.assessment_id ? assessmentById.get(x.assessment_id) || null : null })) }});
+ const inDateRange = d => {
+   const s = String(d || '').slice(0, 10);
+   if (fromDate && s && s < fromDate) return false;
+   if (toDate && s && s > toDate) return false;
+   return true;
+ };
+ const filteredAssessments = allAssessments.filter(a => {
+   if (assessmentFilterRaw !== 'both' && String(a.assessment_type || '').toLowerCase() !== assessmentFilterRaw) return false;
+   if (!inDateRange(a.assessment_date)) return false;
+   return true;
+ });
+ const assessmentById = new Map(filteredAssessments.map(a => [a.id, { ...a, subject: subjectById.get(a.subject_id) || 'Subject' }]));
+ const filteredScoresAll = allScores.filter(sc => assessmentById.has(sc.assessment_id));
+ const filteredAttendanceAll = allAttendance.filter(a => inDateRange(a.attendance_date));
+ const filteredRemarksAll = allRemarks.filter(r => {
+   if (r.assessment_id && !assessmentById.has(r.assessment_id)) {
+     if (assessmentFilterRaw !== 'both') return false;
+   }
+   if (assessmentFilterRaw === 'exam' && r.category === 'test') return false;
+   if (assessmentFilterRaw === 'test' && r.category === 'exam') return false;
+   return inDateRange(r.created_at);
+ });
+ // Compute class benchmarks across all students in the class for the selected filter
+ const stuTotals = new Map();
+ const subjStudentMap = new Map();
+ for (const sc of filteredScoresAll) {
+   const a = assessmentById.get(sc.assessment_id);
+   if (!a || Number(a.total_marks) <= 0) continue;
+   const obt = Number(sc.obtained_marks) || 0;
+   const tot = Number(a.total_marks) || 0;
+   const stAgg = stuTotals.get(sc.student_id) || { obtained: 0, total: 0 };
+   stAgg.obtained += obt;
+   stAgg.total += tot;
+   stuTotals.set(sc.student_id, stAgg);
+   const subjKey = a.subject || 'Subject';
+   if (!subjStudentMap.has(subjKey)) subjStudentMap.set(subjKey, new Map());
+   const sMap = subjStudentMap.get(subjKey);
+   const subAgg = sMap.get(sc.student_id) || { obtained: 0, total: 0 };
+   subAgg.obtained += obt;
+   subAgg.total += tot;
+   sMap.set(sc.student_id, subAgg);
+ }
+ const rankedStudents = [...stuTotals.entries()]
+   .filter(([, v]) => v.total > 0)
+   .map(([sid, v]) => ({ studentId: sid, pct: Math.round((v.obtained / v.total) * 1000) / 10 }))
+   .sort((a, b) => b.pct - a.pct);
+ const rankByStudent = {};
+ let lastPct = null, currentRank = 0;
+ rankedStudents.forEach((entry, idx) => {
+   if (lastPct === null || entry.pct < lastPct) { currentRank = idx + 1; lastPct = entry.pct; }
+   rankByStudent[entry.studentId] = {
+     rank: currentRank,
+     of: rankedStudents.length,
+     percentile: rankedStudents.length > 1 ? Math.round(((rankedStudents.length - currentRank) / (rankedStudents.length - 1)) * 100) : 100
+   };
+ });
+ const medianOf = nums => {
+   if (!nums.length) return null;
+   const sorted = nums.slice().sort((a, b) => a - b);
+   const m = Math.floor(sorted.length / 2);
+   const val = sorted.length % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
+   return Math.round(val * 10) / 10;
+ };
+ const classAverage = rankedStudents.length ? Math.round((rankedStudents.reduce((sum, x) => sum + x.pct, 0) / rankedStudents.length) * 10) / 10 : null;
+ const classMedian = medianOf(rankedStudents.map(x => x.pct));
+ const classHighest = rankedStudents.length ? rankedStudents[0].pct : null;
+ const classLowest = rankedStudents.length ? rankedStudents[rankedStudents.length - 1].pct : null;
+ const subjectStats = {};
+ for (const [subjName, sMap] of subjStudentMap.entries()) {
+   const pcts = [...sMap.values()].filter(v => v.total > 0).map(v => Math.round((v.obtained / v.total) * 1000) / 10);
+   if (pcts.length) {
+     subjectStats[subjName] = {
+       avg: Math.round((pcts.reduce((a, b) => a + b, 0) / pcts.length) * 10) / 10,
+       median: medianOf(pcts),
+       highest: Math.max(...pcts),
+       count: pcts.length
+     };
+   }
+ }
+ const targetIdSet = new Set(targetStudents.map(s => s.id));
+ const nameById = new Map(targetStudents.map(x => [x.id, x.full_name]));
+ const scopedAttendance = filteredAttendanceAll.filter(x => targetIdSet.has(x.student_id));
+ const scopedScores = filteredScoresAll.filter(x => targetIdSet.has(x.student_id));
+ const scopedRemarks = filteredRemarksAll.filter(x => targetIdSet.has(x.student_id));
+ const scopedRanks = {};
+ const serverSignatures = {};
+ for (const st of targetStudents) {
+   if (rankByStudent[st.id]) scopedRanks[st.id] = rankByStudent[st.id];
+   const tot = stuTotals.get(st.id) || { obtained: 0, total: 0 };
+   const attCnt = scopedAttendance.filter(a => a.student_id === st.id).length;
+   serverSignatures[st.id] = transcriptSignature(`${schoolRow?.school_code || user.school_id}|${st.id}|${st.login_id}|${assessmentFilterRaw}|${fromDate || ''}|${toDate || ''}|${tot.obtained.toFixed(2)}|${tot.total.toFixed(2)}|${attCnt}`);
+ }
+ await audit(db, user, 'report_card_generated', requestedStudentId ? 'student' : 'class', requestedStudentId || classId, {
+   assessmentType: assessmentFilterRaw,
+   studentCount: targetStudents.length,
+   from: fromDate || null,
+   to: toDate || null
+ });
+ return json(res, 200, {
+   ok: true,
+   data: {
+     school: schoolRow || { name: 'ArixSchool', school_code: '' },
+     classInfo: { id: clsRow.id, name: clsRow.name, section: clsRow.section || '', teachers: teacherUsers },
+     filters: { assessmentType: assessmentFilterRaw, from: fromDate || null, to: toDate || null, studentId: requestedStudentId },
+     benchmarks: { classSize: Math.max(allClassStudents.length, rankedStudents.length), evaluatedCount: rankedStudents.length, classAverage, classMedian, classHighest, classLowest, subjectStats, rankByStudent: scopedRanks }, serverSignatures,
+     students: targetStudents,
+     attendance: scopedAttendance.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student' })),
+     assessments: filteredAssessments.map(a => ({ ...a, subject: subjectById.get(a.subject_id) || 'Subject' })),
+     scores: scopedScores.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment: assessmentById.get(x.assessment_id) || null })),
+     remarks: scopedRemarks.map(x => ({ ...x, studentName: nameById.get(x.student_id) || 'Student', assessment: x.assessment_id ? assessmentById.get(x.assessment_id) || null : null }))
+   }
+ });
  } if (action === 'dashboard') return json(res, 200, { ok: true, data: await dashboard(db, user) });
  if (action === 'workspace_bootstrap') { const [classes, students, editPermissions] = await Promise.all([ listClasses(db, user), listStudents(db, user), user.role === 'teacher' ? queryRows(db.from('teacher_edit_permissions').select('class_id,can_edit') .eq('school_id', user.school_id).eq('teacher_id', user.id).limit(2000), 'teacher edit permissions') : Promise.resolve([]) ]);
  return json(res, 200, { ok: true, classes, students, editPermissions });
@@ -776,6 +921,17 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  const { data, error } = await db.from('teacher_edit_permissions').upsert({ school_id: user.school_id, class_id: classId, teacher_id: teacherId, can_edit: body.canEdit, granted_by: user.id, updated_at: new Date().toISOString() }, { onConflict: 'school_id,class_id,teacher_id' }).select('class_id,teacher_id,can_edit').single();
  if (error) throw new Error('teacher edit permission update failed');
  await audit(db, user, body.canEdit ? 'teacher_edit_granted' : 'teacher_edit_revoked', 'class', classId, { teacherId });
+ const permCls = await classExists(db, user, classId).catch(() => ({ name: 'your class', section: '' }));
+ const permClsLabel = `${permCls.name}${permCls.section ? ' · ' + permCls.section : ''}`;
+ await notifyUsers(db, {
+   schoolId: user.school_id,
+   userIds: [teacherId],
+   excludeUserId: user.id,
+   allowedRoles: ['teacher'],
+   category: 'class_task',
+   title: body.canEdit ? `Edit Access Granted: ${permClsLabel}` : `Edit Access Updated: ${permClsLabel}`,
+   body: body.canEdit ? `${safeText(user.full_name, 80)} enabled record editing for you in ${permClsLabel}.` : `${safeText(user.full_name, 80)} switched your access for ${permClsLabel} to view-only.`
+ });
  return json(res, 200, { ok: true, permission: data });
  } if (action === 'create_parent_account') { requireUser(user, ['principal']);
  await rateLimit(`parent-account:user:${user.id}`, 20, 3600);
@@ -893,7 +1049,7 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
    });
  }
  return json(res, 200, { ok: true, message: `Imported ${scoreRows.length} marks records. Students and parents have been notified.` });
- } if (action === 'principal_delete_student') { requireUser(user, ['principal']);
+ } if (action === 'principal_delete_student') { requireUser(user, ['principal']); await rateLimit(`delete-student:user:${user.id}`, 30, 3600);
  await rateLimit(`principal:delete-student:${user.id}`, 30, 3600);
  const studentId = ensureUuid(body.studentId, 'Student');
  const target = await queryOne(db.from('school_users').select('id,role,full_name,login_id').eq('id', studentId).eq('school_id', user.school_id).eq('role', 'student').maybeSingle(), 'delete student check');
@@ -910,7 +1066,7 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  await db.from('school_users').delete().eq('id', studentId).eq('school_id', user.school_id).eq('role', 'student');
  await audit(db, user, 'student_deleted', 'student', studentId, { loginId: target.login_id });
  return json(res, 200, { ok: true, message: 'Student deleted.' });
- } if (action === 'principal_delete_school') { requireUser(user, ['principal']);
+ } if (action === 'principal_delete_school') { requireUser(user, ['principal']); await rateLimit(`delete-school:user:${user.id}`, 3, 3600);
  await rateLimit(`principal:delete-school:${user.id}`, 5, 3600);
  const code = textField(body.confirmSchoolCode, 'School ID', 2, 50);
  const school = await queryOne(db.from('schools').select('id, school_code').eq('id',user.school_id).single(), 'school check');
@@ -957,6 +1113,17 @@ const { data: rotated, error } = await db.rpc('rotate_student_credentials_batch'
  if(error){if(error.code==='23505')fail(409,'This teacher is already allocated to that class.');
 throw new Error('class teacher assignment failed');
 } await audit(db,user,'class_teacher_assigned','class',classId,{teacherId});
+ const assignedCls = await classExists(db, user, classId).catch(() => ({ name: 'a class', section: '' }));
+ const assignedClsLabel = `${assignedCls.name}${assignedCls.section ? ' · ' + assignedCls.section : ''}`;
+ await notifyUsers(db, {
+   schoolId: user.school_id,
+   userIds: [teacherId],
+   excludeUserId: user.id,
+   allowedRoles: ['teacher'],
+   category: 'class_task',
+   title: `Class Allocation: ${assignedClsLabel}`,
+   body: `You have been appointed as Class Teacher for ${assignedClsLabel} by ${safeText(user.full_name, 80)}.`
+ });
  return json(res,201,{ok:true,assignment:data});
  } if (action === 'create_subject') { requireUser(user, ['principal']);
  const classId=ensureUuid(body.classId,'Class');
@@ -971,6 +1138,19 @@ if(!t||t.role!=='teacher'||!t.active)fail(400,'Choose an active teacher from thi
  if(error){if(error.code==='23505')fail(409,'That subject already exists in this class.');
 throw new Error('subject creation failed');
 } await audit(db,user,'subject_created','subject',data.id,{classId,teacherId});
+ if (teacherId) {
+   const subCls = await classExists(db, user, classId).catch(() => ({ name: 'Class', section: '' }));
+   const subClsLabel = `${subCls.name}${subCls.section ? ' · ' + subCls.section : ''}`;
+   await notifyUsers(db, {
+     schoolId: user.school_id,
+     userIds: [teacherId],
+     excludeUserId: user.id,
+     allowedRoles: ['teacher'],
+     category: 'class_task',
+     title: `Subject Assigned: ${name}`,
+     body: `You have been assigned to teach ${name} for ${subClsLabel}.`
+   });
+ }
  return json(res,201,{ok:true,subject:data});
  } if (action === 'principal_update_subject') { requireUser(user, ['principal']);
  const subjectId = ensureUuid(body.subjectId, 'Subject');
@@ -998,6 +1178,19 @@ if(!t||t.role!=='teacher'||!t.active)fail(400,'Choose an active teacher from thi
  if(error)throw new Error('subject assignment failed');
  if(!data)fail(404,'Subject not found.');
  await audit(db,user,'subject_teacher_assigned','subject',subjectId,{teacherId});
+ if (teacherId && data.class_id) {
+   const subCls = await classExists(db, user, data.class_id).catch(() => ({ name: 'Class', section: '' }));
+   const subClsLabel = `${subCls.name}${subCls.section ? ' · ' + subCls.section : ''}`;
+   await notifyUsers(db, {
+     schoolId: user.school_id,
+     userIds: [teacherId],
+     excludeUserId: user.id,
+     allowedRoles: ['teacher'],
+     category: 'class_task',
+     title: `Subject Assigned: ${data.name}`,
+     body: `You have been assigned to teach ${data.name} for ${subClsLabel}.`
+   });
+ }
  return json(res,200,{ok:true,subject:data});
  } if (action === 'create_student') { requireUser(user, ['principal','teacher']);
  const result=await createStudent(db,user,body);
@@ -1301,50 +1494,77 @@ if(!data)fail(404,'Teacher or student not found.');
  if(!body.active)await db.from('login_sessions').delete().eq('user_id',targetId);
  await audit(db,user,body.active?'user_activated':'user_deactivated','school_user',targetId,{});
 return json(res,200,{ok:true,user:data});
- } if (action === 'check_notifications') { requireUser(user, ['parent', 'student']);
- const since = body.since ? String(body.since) : null;
+ } if (action === 'check_notifications') {
+   const ALL_ROLES = ['principal', 'teacher', 'student', 'parent', 'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'];
+   requireUser(user, ALL_ROLES);
+   await rateLimit(`notif:check:user:${user.id}`, 120, 60);
+   const since = body.since ? strictIsoDateTime(String(body.since)) : null;
 
-// 1. Fetch unread notifications from user_notifications table
-let notifQuery = db.from('user_notifications') .select('id,student_id,title,body,attendance_date,status,is_read,created_at') .eq('school_id', user.school_id) .eq('user_id', user.id) .eq('is_read', false) .order('created_at', { ascending: false }) .limit(25);
- if (since) notifQuery = notifQuery.gt('created_at', since);
- let unread = [];
- try { const { data } = await notifQuery;
- if (Array.isArray(data)) unread = data;
- } catch {}
-// Mark delivered notifications as read if markRead is true
-if (unread.length && body.markRead !== false) { const ids = unread.map(n => n.id);
- try { await db.from('user_notifications').update({ is_read: true }).in('id', ids).eq('user_id', user.id);
- } catch {} }
-// 2. Fallback: Also return today's live attendance for all linked children (or self if student)
-// so even if parent_student_links wasn't triggered, multi-child parents always get instant alerts!
-let targetStudentIds = [];
- if (user.role === 'parent') {
+   let notifQuery = db.from('user_notifications')
+     .select('id,student_id,title,body,attendance_date,status,is_read,created_at')
+     .eq('school_id', user.school_id)
+     .eq('user_id', user.id)
+     .eq('is_read', false)
+     .order('created_at', { ascending: false })
+     .limit(25);
+   if (since) notifQuery = notifQuery.gt('created_at', since);
+   let unread = [];
    try {
-     const { data: links, error: linksError } = await db.from('parent_student_links')
-       .select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id);
-     if (linksError) throw new Error('parent notification links lookup failed');
-     if (Array.isArray(links)) targetStudentIds = links.map(link => link.student_id).filter(Boolean);
-   } catch (error) {
-     console.error('[ArixSchool notifications] Parent links lookup failed');
-     targetStudentIds = [];
+     const { data } = await notifQuery;
+     if (Array.isArray(data)) unread = data;
+   } catch {}
+
+   if (unread.length && body.markRead === true) {
+     const ids = unread.map(n => n.id);
+     try { await db.from('user_notifications').update({ is_read: true }).in('id', ids).eq('school_id', user.school_id).eq('user_id', user.id); } catch {}
    }
- } else if (user.role === 'student') {
-   targetStudentIds = [user.id];
- }
- let liveAttendance = [];
- if (targetStudentIds.length) { const [attRows, stuRows, clsRows] = await Promise.all([ queryRows(db.from('attendance').select('id,student_id,class_id,attendance_date,status,created_at').eq('school_id', user.school_id).eq('attendance_date', new Date().toISOString().slice(0, 10)).in('student_id', targetStudentIds).order('created_at', { ascending: false}).limit(20), 'live att poll'), queryRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).in('id',targetStudentIds), 'live stu names'), queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id), 'live cls names') ]);
- const nameMap = new Map(stuRows.map(s => [s.id, s.full_name]));
- const clsMap = new Map(clsRows.map(c => [c.id, `${c.name}${c.section ? ' ' + c.section : ''}`]));
- liveAttendance = attRows.map(a => { const childName = nameMap.get(a.student_id) || 'Student';
- const className = clsMap.get(a.class_id) || 'Class';
- const st = String(a.status || 'present').toLowerCase();
- return { id: `att-${a.id}-${a.status}`, studentId: a.student_id, studentName: childName, className, date: a.attendance_date, status: st, createdAt: a.created_at, title: user.role === 'parent' ? `Attendance: ${childName} (${className})` : `Attendance Marked: ${st.toUpperCase()}`, body: user.role === 'parent' ? `Your child ${childName} (${className}) is ${st} today in school.` : `Your attendance is marked ${st} today in school (${childName} - ${className}).` };
- });
- } const unreadCount = await db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false).then(r => r.count || 0).catch(() => unread.length);
- return json(res, 200, { ok: true, notifications: unread, unreadCount, liveAttendance, serverTime: new Date().toISOString() });
+
+   // Live attendance fallback applies strictly to parents and students
+   let liveAttendance = [];
+   if (user.role === 'parent' || user.role === 'student') {
+     let targetStudentIds = [];
+     if (user.role === 'parent') {
+       try {
+         const { data: links, error: linksError } = await db.from('parent_student_links')
+           .select('student_id').eq('school_id', user.school_id).eq('parent_id', user.id);
+         if (linksError) throw new Error('parent notification links lookup failed');
+         if (Array.isArray(links)) targetStudentIds = links.map(link => link.student_id).filter(Boolean);
+       } catch {
+         console.error('[ArixSchool notifications] Parent links lookup failed');
+         targetStudentIds = [];
+       }
+     } else {
+       targetStudentIds = [user.id];
+     }
+     if (targetStudentIds.length) {
+       const [attRows, stuRows, clsRows] = await Promise.all([
+         queryRows(db.from('attendance').select('id,student_id,class_id,attendance_date,status,created_at').eq('school_id', user.school_id).eq('attendance_date', new Date().toISOString().slice(0, 10)).in('student_id', targetStudentIds).order('created_at', { ascending: false }).limit(20), 'live att poll'),
+         queryRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).in('id', targetStudentIds), 'live stu names'),
+         queryRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id), 'live cls names')
+       ]);
+       const nameMap = new Map(stuRows.map(s => [s.id, s.full_name]));
+       const clsMap = new Map(clsRows.map(c => [c.id, `${c.name}${c.section ? ' ' + c.section : ''}`]));
+       liveAttendance = attRows.map(a => {
+         const childName = nameMap.get(a.student_id) || 'Student';
+         const className = clsMap.get(a.class_id) || 'Class';
+         const st = String(a.status || 'present').toLowerCase();
+         return {
+           id: `att-${a.id}-${a.status}`, studentId: a.student_id, studentName: childName, className,
+           date: a.attendance_date, status: st, createdAt: a.created_at,
+           title: user.role === 'parent' ? `Attendance: ${childName} (${className})` : `Attendance Marked: ${st.toUpperCase()}`,
+           body: user.role === 'parent' ? `Your child ${childName} (${className}) is ${st} today in school.` : `Your attendance is marked ${st} today in school (${childName} - ${className}).`
+         };
+       });
+     }
+   }
+
+   const unreadCount = await Promise.resolve(db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false)).then(r => r.count || 0).catch(() => unread.length);
+   return json(res, 200, { ok: true, notifications: unread, unreadCount, liveAttendance, serverTime: new Date().toISOString() });
  } if (action === 'list_notifications') {
-   requireUser(user, ['parent', 'student']);
-   const limit = Math.min(60, Math.max(1, Number.parseInt(body.limit, 10) || 40));
+   const ALL_ROLES = ['principal', 'teacher', 'student', 'parent', 'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'];
+   requireUser(user, ALL_ROLES);
+   await rateLimit(`notif:list:user:${user.id}`, 120, 60);
+   const limit = Math.min(80, Math.max(1, Number.parseInt(body.limit, 10) || 40));
    const category = body.category ? textField(body.category, 'Category', 1, 32).toLowerCase() : null;
    let q = db.from('user_notifications')
      .select('id,student_id,title,body,attendance_date,status,is_read,created_at')
@@ -1352,17 +1572,19 @@ let targetStudentIds = [];
      .eq('user_id', user.id)
      .order('created_at', { ascending: false })
      .limit(limit);
+   if (body.unreadOnly === true) q = q.eq('is_read', false);
    if (category && category !== 'all') {
      if (category === 'attendance') q = q.in('status', ['present', 'absent', 'late', 'excused', 'attendance']);
      else q = q.eq('status', category);
    }
    const [rowsRes, unreadCount] = await Promise.all([
-     q.then(r => r.data || []).catch(() => []),
-     db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false).then(r => r.count || 0).catch(() => 0)
+     Promise.resolve(q).then(r => r.data || []).catch(() => []),
+     Promise.resolve(db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false)).then(r => r.count || 0).catch(() => 0)
    ]);
    return json(res, 200, { ok: true, notifications: rowsRes, unreadCount, serverTime: new Date().toISOString() });
  } if (action === 'mark_notifications_read') {
-   requireUser(user, ['parent', 'student']);
+   const ALL_ROLES = ['principal', 'teacher', 'student', 'parent', 'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'];
+   requireUser(user, ALL_ROLES);
    if (body.all === true) {
      await db.from('user_notifications').update({ is_read: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false);
      return json(res, 200, { ok: true, unreadCount: 0 });
@@ -1371,7 +1593,7 @@ let targetStudentIds = [];
    if (ids.length) {
      await db.from('user_notifications').update({ is_read: true }).eq('school_id', user.school_id).eq('user_id', user.id).in('id', ids);
    }
-   const unreadCount = await db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false).then(r => r.count || 0).catch(() => 0);
+   const unreadCount = await Promise.resolve(db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false)).then(r => r.count || 0).catch(() => 0);
    return json(res, 200, { ok: true, unreadCount });
  } fail(400, 'Unknown school action.');
  } module.exports = async function backendHandler(req, res) { try { return await handle(req, res);

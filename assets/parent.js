@@ -108,6 +108,14 @@
     Arix.initNotifications('parent');
     Arix.renderNotificationsPanel('family-notif-panel');
     document.getElementById('family-sign-out').addEventListener('click', Arix.signOut);
+    document.querySelectorAll('[data-family-report]').forEach(button => {
+      button.addEventListener('click', () => {
+        const child = children.find(c => c.id === button.dataset.familyReport);
+        if (child && window.ArixReportCard) {
+          ArixReportCard.openForSelf({ studentId: child.id, studentName: child.full_name, school, role: 'parent' });
+        }
+      });
+    });
     document.querySelectorAll('[data-family-performance]').forEach(button => {
       button.addEventListener('click', () => {
         location.href = `/analytics.html?studentId=${encodeURIComponent(button.dataset.familyPerformance)}`;
@@ -137,7 +145,7 @@
       </div>
       ${s.latestRemark ? `<div class="notice" style="margin-top:12px;font-size:12.5px"><strong>Latest teacher note:</strong> ${esc(s.latestRemark.note)}</div>` : ''}
       <div class="form-actions" style="margin-top:14px">
-        <button type="button" class="btn" data-family-performance="${esc(child.id)}">View performance</button>
+        <button type="button" class="btn" data-family-report="${esc(child.id)}">Official Report Card</button><button type="button" class="btn secondary" data-family-performance="${esc(child.id)}">View performance</button>
       </div>
     </section>`;
   }

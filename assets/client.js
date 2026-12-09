@@ -2,9 +2,34 @@
   'use strict';
   const toastRoot = document.createElement('div');
   toastRoot.className = 'toast-wrap';
+  toastRoot.setAttribute('aria-live', 'polite');
+  toastRoot.setAttribute('aria-atomic', 'false');
   document.addEventListener('DOMContentLoaded', () => {
     if (!toastRoot.isConnected) document.body.appendChild(toastRoot);
   });
+
+  const SAFE_RETRY_ACTIONS = new Set([
+    'me', 'dashboard', 'records', 'list', 'bootstrap', 'workspace_bootstrap',
+    'list_classes', 'list_students', 'list_teachers', 'list_notifications',
+    'check_notifications', 'list_accounts', 'fee_summary', 'library_books', 'report_card_data', 'today_dashboard', 'global_search', 'student_profile_360', 'approvals_queue', 'setup_wizard_status', 'gradebook_load', 'attendance_2_load', 'attendance_2_monthly_report', 'unified_calendar', 'activity_history'
+  ]);
+  const ALL_NOTIF_ROLES = new Set([
+    'principal', 'teacher', 'student', 'parent',
+    'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'
+  ]);
+  const ROLE_HOME_URL = {
+    principal: '/principal.html',
+    teacher: '/teacher.html',
+    student: '/student.html',
+    parent: '/parent.html',
+    librarian: '/librarian.html',
+    accountant: '/fees.html',
+    transport_manager: '/transport.html',
+    hr_manager: '/staff.html',
+    admissions_officer: '/admissions.html',
+    staff: '/operations.html'
+  };
+  let sessionRedirectScheduled = false;
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({
@@ -12,17 +37,60 @@
     }[c]));
   }
 
-  async function request(url, action, data) {
+  const inFlightWrites = new Map();
+  let connState = navigator.onLine === false ? 'offline' : 'online';
+
+  function emitConnectivity(nextState, detail = '') {
+    if (nextState === connState && !detail) return;
+    connState = nextState;
+    try {
+      window.dispatchEvent(new CustomEvent('arix:connectivity', { detail: { state: nextState, detail } }));
+    } catch {}
+  }
+
+  function adaptiveTimeoutMs() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const eff = conn && conn.effectiveType ? String(conn.effectiveType) : '';
+    if (eff === 'slow-2g' || eff === '2g') return 45000;
+    if (eff === '3g') return 35000;
+    return 26000;
+  }
+
+  function makeIdemKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function requestOnce(url, action, data) {
     let response;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), adaptiveTimeoutMs()) : null;
+    const started = Date.now();
     try {
       response = await fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ action, ...(data || {}) })
+        body: JSON.stringify({ action, ...(data || {}) }),
+        ...(controller ? { signal: controller.signal } : {})
       });
-    } catch {
-      throw new Error('Network connection failed. Check your internet connection and retry.');
+    } catch (err) {
+      if (navigator.onLine === false) emitConnectivity('offline');
+      else emitConnectivity('reconnecting');
+      if (err && err.name === 'AbortError') {
+        const e = new Error('The request took too long to respond. Please check your connection and retry.');
+        e.transient = true;
+        throw e;
+      }
+      const e = new Error('Network connection failed. Your local draft is safe — check your connection and retry.');
+      e.transient = true;
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const elapsed = Date.now() - started;
+    if (response.ok) {
+      emitConnectivity(elapsed > 4500 ? 'slow' : 'online');
     }
     let result = {};
     try { result = await response.json(); } catch {}
@@ -30,26 +98,85 @@
       const error = new Error(result.error || 'Request failed. Please retry.');
       error.status = response.status;
       error.code = result.code;
+      error.transient = response.status === 502 || response.status === 503 || response.status === 504 || response.status === 408;
       throw error;
     }
     return result;
   }
 
+  async function request(url, action, data) {
+    const act = String(action || '');
+    const canRetry = SAFE_RETRY_ACTIONS.has(act);
+    const payload = data ? { ...data } : {};
+
+    // Duplicate-submission protection for write actions
+    let writeLockKey = null;
+    if (!canRetry && url !== '/api/auth') {
+      if (!payload._idemKey) payload._idemKey = makeIdemKey();
+      writeLockKey = `${url}:${act}:${JSON.stringify(data || {})}`;
+      if (inFlightWrites.has(writeLockKey)) {
+        return inFlightWrites.get(writeLockKey);
+      }
+    }
+
+    const exec = async () => {
+      try {
+        return await requestOnce(url, act, payload);
+      } catch (err) {
+        if (canRetry && err && err.transient && navigator.onLine !== false) {
+          emitConnectivity('reconnecting');
+          for (const baseMs of [650, 1500, 2800]) {
+            const jitter = Math.floor(Math.random() * 250);
+            await new Promise(r => setTimeout(r, baseMs + jitter));
+            try {
+              const out = await requestOnce(url, act, payload);
+              emitConnectivity('online');
+              return out;
+            } catch (retryErr) {
+              if (!retryErr || !retryErr.transient) throw retryErr;
+              err = retryErr;
+            }
+          }
+        }
+        if (err && err.status === 401 && url !== '/api/auth' && !sessionRedirectScheduled) {
+          const path = String(location.pathname || '');
+          if (!['/school.html', '/mschool.html', '/index.html', '/', '/account-access.html'].includes(path)) {
+            sessionRedirectScheduled = true;
+            toast('Your session has expired. Redirecting to sign in…', 'error');
+            setTimeout(() => { location.href = '/school.html'; }, 1400);
+          }
+        }
+        throw err;
+      } finally {
+        if (writeLockKey) inFlightWrites.delete(writeLockKey);
+      }
+    };
+
+    const promise = exec();
+    if (writeLockKey) inFlightWrites.set(writeLockKey, promise);
+    return promise;
+  }
+
   function api(action, data) { return request('/api/backend', action, data); }
   function auth(action, data) { return request('/api/auth', action, data); }
   function modules(action, data) { return request('/api/modules', action, data); }
+  function v2(action, data) { return request('/api/v2', action, data); }
 
   function toast(message, type) {
     if (!toastRoot.isConnected && document.body) document.body.appendChild(toastRoot);
     const node = document.createElement('div');
     node.className = 'toast ' + (type || '');
+    node.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    node.title = 'Click to dismiss';
     node.textContent = String(message || '');
-    toastRoot.appendChild(node);
-    setTimeout(() => {
+    const dismiss = () => {
       node.style.opacity = '0';
       node.style.transform = 'translateY(8px)';
-      setTimeout(() => node.remove(), 250);
-    }, 3800);
+      setTimeout(() => node.remove(), 220);
+    };
+    node.addEventListener('click', dismiss);
+    toastRoot.appendChild(node);
+    setTimeout(dismiss, 4000);
   }
 
   function initials(name) {
@@ -108,31 +235,44 @@
     if (!form) return;
     form.querySelectorAll('button[type="submit"]').forEach(b => {
       if (busy) {
-        b.dataset.label = b.textContent;
+        if (!b.dataset.label) b.dataset.label = b.textContent;
         b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         b.textContent = label || 'Please wait…';
       } else {
         b.disabled = false;
-        b.textContent = b.dataset.label || 'Save';
-        delete b.dataset.label;
+        b.removeAttribute('aria-busy');
+        if (b.dataset.label) {
+          b.textContent = b.dataset.label;
+          delete b.dataset.label;
+        }
       }
     });
   }
 
+  let modalEscHandler = null;
   function modal(title, body, buttons = '') {
     closeModal();
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
     wrap.id = 'arix-modal';
-    wrap.innerHTML = `<div class="modal" role="dialog" aria-modal="true"><div class="modal-title"><div><h2>${esc(title)}</h2></div><button type="button" class="icon-button" aria-label="Close" id="arix-modal-close">×</button></div>${body}${buttons}</div>`;
+    wrap.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="arix-modal-heading"><div class="modal-title"><div><h2 id="arix-modal-heading">${esc(title)}</h2></div><button type="button" class="icon-button" aria-label="Close" id="arix-modal-close">×</button></div>${body}${buttons}</div>`;
     document.body.appendChild(wrap);
+    document.body.classList.add('modal-open');
     wrap.addEventListener('click', e => { if (e.target === wrap) closeModal(); });
     document.getElementById('arix-modal-close').addEventListener('click', closeModal);
+    modalEscHandler = e => { if (e.key === 'Escape') closeModal(); };
+    document.addEventListener('keydown', modalEscHandler);
     return wrap;
   }
 
   function closeModal() {
     document.getElementById('arix-modal')?.remove();
+    document.body?.classList.remove('modal-open');
+    if (modalEscHandler) {
+      document.removeEventListener('keydown', modalEscHandler);
+      modalEscHandler = null;
+    }
   }
 
   function credentialModal(title, credentials, note) {
@@ -257,7 +397,7 @@
   function downloadCsv(filename, rows) {
     const csv = (rows || []).map(row => row.map(v => {
       let s = String(v == null ? '' : v);
-      if (/^[\u0000-\u0020]*[=+\-@]/.test(s)) s = "'" + s;
+      if (/^[\u0000-\u0020]*[=+\-@\t\r]/.test(s)) s = "'" + s;
       return `"${s.replace(/"/g, '""')}"`;
     }).join(',')).join('\r\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
@@ -270,11 +410,16 @@
   }
 
   function navShell({ school, user, items, active, roleLabel }) {
-    const isFamily = user && (user.role === 'student' || user.role === 'parent');
-    const bellBtn = isFamily
+    const hasNotif = Boolean(user && ALL_NOTIF_ROLES.has(String(user.role || '').toLowerCase()));
+    const bellBtn = hasNotif
       ? `<button type="button" class="icon-button notif-bell-btn" id="arix-notif-bell" aria-label="Notifications" title="Notifications">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           <span class="notif-badge" id="arix-notif-badge" hidden>0</span>
+        </button>`
+      : '';
+    const jumpBtn = hasNotif
+      ? `<button type="button" class="icon-button quick-jump-btn" id="arix-quick-jump-btn" aria-label="Quick Jump (Ctrl+K)" title="Quick Jump (Ctrl+K)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </button>`
       : '';
     return `<div class="layout">
@@ -283,7 +428,7 @@
         <div class="side-school"><div class="school-bubble">${esc((school?.name || 'A').slice(0, 1).toUpperCase())}</div><div><strong>${esc(school?.name || 'Your school')}</strong><span>${esc(school?.school_code || 'School ID pending')}</span></div></div>
         <div class="nav-label">Workspace</div>
         <nav class="side-nav" aria-label="Primary navigation">${items.map(item => `<button type="button" class="nav-btn ${item.id === active ? 'active' : ''}" data-nav="${esc(item.id)}"><span class="nav-icon">${item.icon}</span><span class="nav-text">${esc(item.label)}</span></button>`).join('')}</nav>
-        <div class="sidebar-bottom">Private school workspace<br>Built for focused learning.</div>
+        <div class="sidebar-bottom">Private school workspace<br>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> to jump anywhere.</div>
       </aside>
       <div class="main">
         <div class="main-top">
@@ -292,6 +437,7 @@
             <div class="main-school-title">${esc(school?.name || 'ArixSchool')}</div>
           </div>
           <div class="user-chip">
+            ${jumpBtn}
             ${bellBtn}
             <div class="avatar">${esc(initials(user?.fullName))}</div>
             <div class="user-chip-meta"><strong>${esc(user?.fullName || 'Account')}</strong><span>${esc(roleTitle(user?.role))} · ${esc(user?.loginId || '')}</span></div>
@@ -353,7 +499,26 @@
     document.getElementById('credential-close').onclick = closeModal;
   }
 
+  function safeHref(url, fallback = '/school.html') {
+    const s = String(url || '').trim();
+    if (s.startsWith('/') && !s.startsWith('//')) return s;
+    if (/^https:\/\//i.test(s)) return s;
+    return fallback;
+  }
+
+  function clearAllLocalDrafts() {
+    try {
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('arix_draft_') || k === 'arix_smart_ctx')) toRemove.push(k);
+      }
+      toRemove.forEach(k => localStorage.removeItem(k));
+    } catch {}
+  }
+
   async function signOut() {
+    clearAllLocalDrafts();
     if (window.AndroidBridge && typeof window.AndroidBridge.onUserLogout === 'function') {
       try { window.AndroidBridge.onUserLogout(); } catch {}
     }
@@ -361,7 +526,22 @@
     location.href = '/school.html';
   }
 
-  // ---- Interconnected Notification Engine (Student & Parent) ----
+  async function signOutAllDevices() {
+    if (!confirm('Sign out of ArixSchool on ALL phones, tablets and computers?')) return;
+    try {
+      await auth('logout_all', {});
+      toast('Signed out from all devices.', 'success');
+    } catch (e) {
+      toast(e?.message || 'Could not revoke all sessions.', 'error');
+      return;
+    }
+    if (window.AndroidBridge && typeof window.AndroidBridge.onUserLogout === 'function') {
+      try { window.AndroidBridge.onUserLogout(); } catch {}
+    }
+    setTimeout(() => { location.href = '/school.html'; }, 500);
+  }
+
+  // ---- Role-Scoped Interconnected Notification Engine (All 10 Roles) ----
   let notifPoller = null;
   let notifInFlight = false;
   let notifLastActivity = Date.now();
@@ -374,24 +554,64 @@
   const NOTIF_ACTIVE_POLL_MS = 30_000;
   const NOTIF_IDLE_POLL_MS = 60_000;
 
-  const CATEGORY_GROUPS = {
-    all: null,
-    attendance: ['present', 'absent', 'late', 'excused', 'attendance'],
-    marks: ['marks', 'exam', 'report_card', 'remark', 'promotion'],
-    studies: ['homework', 'timetable', 'resource', 'remedial', 'portfolio'],
-    library: ['library'],
-    fees: ['fees'],
-    notices: ['notice', 'calendar', 'holiday', 'transport', 'certificate', 'document']
-  };
+  const FAMILY_CATEGORIES = [
+    ['all', 'All', null],
+    ['attendance', 'Attendance', ['present', 'absent', 'late', 'excused', 'attendance']],
+    ['marks', 'Marks & Exams', ['marks', 'exam', 'report_card', 'remark', 'promotion']],
+    ['studies', 'Studies', ['homework', 'timetable', 'resource', 'remedial', 'portfolio']],
+    ['library', 'Library', ['library']],
+    ['fees', 'Fees', ['fees']],
+    ['notices', 'Notices', ['notice', 'calendar', 'holiday', 'transport', 'certificate', 'document', 'event']]
+  ];
+
+  const TEACHER_CATEGORIES = [
+    ['all', 'All', null],
+    ['classes', 'Classes & Schedule', ['class_task', 'schedule', 'timetable', 'substitution', 'report_card']],
+    ['approvals', 'Leave & HR', ['approval', 'leave', 'hr', 'document']],
+    ['messages', 'Messages', ['message', 'task']],
+    ['notices', 'Notices & Events', ['notice', 'calendar', 'holiday', 'event', 'library']]
+  ];
+
+  const STAFF_CATEGORIES = [
+    ['all', 'All', null],
+    ['approvals', 'Approvals', ['approval', 'leave', 'admissions', 'report_card']],
+    ['tasks', 'Tasks & Ops', ['task', 'class_task', 'schedule', 'timetable', 'transport', 'library', 'certificate', 'document', 'hr']],
+    ['messages', 'Messages', ['message']],
+    ['finance', 'Finance', ['finance', 'fees', 'expense']],
+    ['incidents', 'Incidents', ['incident']],
+    ['notices', 'Notices & Events', ['notice', 'calendar', 'holiday', 'event']]
+  ];
+
+  function categoriesForRole(role) {
+    const r = String(role || '').toLowerCase();
+    if (r === 'student' || r === 'parent') return FAMILY_CATEGORIES;
+    if (r === 'teacher') return TEACHER_CATEGORIES;
+    return STAFF_CATEGORIES;
+  }
 
   function categoryBadge(status) {
     const s = String(status || 'update').toLowerCase();
-    if (['present', 'absent', 'late', 'excused', 'attendance'].includes(s)) return { label: s === 'attendance' ? 'Attendance' : s.toUpperCase(), cls: s === 'absent' ? 'absent' : s === 'late' ? 'late' : 'present' };
+    if (['present', 'absent', 'late', 'excused', 'attendance'].includes(s)) {
+      return { label: s === 'attendance' ? 'Attendance' : s.toUpperCase(), cls: s === 'absent' ? 'absent' : s === 'late' ? 'late' : 'present' };
+    }
+    if (s === 'incident') return { label: 'Incident', cls: 'absent' };
+    if (s === 'approval' || s === 'leave') return { label: s === 'leave' ? 'Leave' : 'Approval', cls: 'late' };
+    if (s === 'finance' || s === 'expense' || s === 'fees') return { label: s === 'finance' ? 'Finance' : s === 'expense' ? 'Expense' : 'Fees', cls: 'late' };
+    if (s === 'message') return { label: 'Message', cls: 'present' };
+    if (s === 'class_task' || s === 'assignment' || s === 'permission') return { label: s === 'permission' ? 'Access' : 'Class Task', cls: 'present' };
+    if (s === 'schedule' || s === 'substitution') return { label: s === 'substitution' ? 'Substitution' : 'Schedule', cls: 'late' };
+    if (s === 'admissions' || s === 'admission') return { label: 'Admissions', cls: 'info' };
+    if (s === 'task') return { label: 'Task', cls: 'present' };
+    if (s === 'inventory') return { label: 'Inventory', cls: 'info' };
+    if (s === 'transport') return { label: 'Transport', cls: 'info' };
+    if (s === 'visitor') return { label: 'Visitor', cls: 'info' };
+    if (s === 'hr') return { label: 'HR', cls: 'info' };
+    if (s === 'document') return { label: 'Document', cls: 'info' };
+    if (s === 'certificate') return { label: 'Certificate', cls: 'info' };
+    if (s === 'library') return { label: 'Library', cls: 'excused' };
     if (['marks', 'exam', 'report_card', 'remark', 'promotion'].includes(s)) return { label: s.replace('_', ' '), cls: 'info' };
     if (['homework', 'timetable', 'resource', 'remedial', 'portfolio'].includes(s)) return { label: s, cls: 'info' };
-    if (s === 'library') return { label: 'Library', cls: 'excused' };
-    if (s === 'fees') return { label: 'Fees', cls: 'late' };
-    return { label: s.replace('_', ' '), cls: 'info' };
+    return { label: s.replace(/_/g, ' '), cls: 'info' };
   }
 
   function updateNotificationBadge(count) {
@@ -407,11 +627,16 @@
     });
   }
 
-  function bindBellButton() {
+  function bindHeaderControls() {
     const bell = document.getElementById('arix-notif-bell');
     if (bell && !bell.dataset.bound) {
       bell.dataset.bound = '1';
       bell.addEventListener('click', () => openNotifications());
+    }
+    const jump = document.getElementById('arix-quick-jump-btn');
+    if (jump && !jump.dataset.bound) {
+      jump.dataset.bound = '1';
+      jump.addEventListener('click', () => { if (window.ArixV2 && typeof window.ArixV2.openCommandCentre === 'function') window.ArixV2.openCommandCentre(); else openQuickJump(); });
     }
   }
 
@@ -441,18 +666,28 @@
     }
   }
 
+  function permissionCopyForRole(role) {
+    const r = String(role || '').toLowerCase();
+    if (r === 'parent') return "Get instant alerts for your child's attendance, marks, homework, library, fees and notices.";
+    if (r === 'student') return 'Get instant alerts for your attendance, marks, homework, library, fees and notices.';
+    if (r === 'teacher') return 'Get alerts only for your classes, substitutions, timetable changes, leave decisions and direct messages.';
+    if (r === 'principal') return 'Get alerts for approvals, leave requests, expenses, safety incidents, admissions and direct messages.';
+    return 'Get role-specific alerts only for tasks, approvals, schedules and messages relevant to your department.';
+  }
+
   async function initNotifications(role) {
-    if (!['parent', 'student'].includes(role)) return;
-    notifRole = role;
-    bindBellButton();
+    const norm = String(role || '').toLowerCase();
+    if (!ALL_NOTIF_ROLES.has(norm)) return;
+    notifRole = norm;
+    bindHeaderControls();
 
     if ('serviceWorker' in navigator) {
       try { await navigator.serviceWorker.register('/sw.js'); } catch {}
     }
     if (window.AndroidBridge && typeof window.AndroidBridge.requestNotificationPermission === 'function') {
-      try { window.AndroidBridge.requestNotificationPermission(role); } catch {}
+      try { window.AndroidBridge.requestNotificationPermission(norm); } catch {}
     }
-    if ('Notification' in window && Notification.permission === 'default') renderPermissionBanner(role);
+    if ('Notification' in window && Notification.permission === 'default') renderPermissionBanner(norm);
 
     if (!notifListenersBound) {
       notifListenersBound = true;
@@ -487,8 +722,8 @@
     banner.className = 'notice notif-perm-banner';
     banner.innerHTML = `
       <div>
-        <strong style="display:block;color:#142033;font-size:13px">Enable Instant School Alerts</strong>
-        <span class="small muted">Get notified for ${role === 'parent' ? "your child's" : 'your'} attendance, marks, homework, library, fees & notices.</span>
+        <strong style="display:block;color:#142033;font-size:13px">Enable Role-Scoped School Alerts</strong>
+        <span class="small muted">${esc(permissionCopyForRole(role))}</span>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0">
         <button type="button" class="btn small-btn" id="arix-enable-notif-btn">Allow</button>
@@ -516,14 +751,14 @@
     if (document.hidden || notifInFlight) return;
     notifInFlight = true;
     try {
-      const seenKey = 'arix_seen_notif_ids_v2';
+      const seenKey = `arix_seen_notif_ids_v3_${notifRole || 'user'}`;
       let seen = [];
       try { seen = JSON.parse(localStorage.getItem(seenKey) || '[]'); } catch { seen = []; }
       const seenSet = new Set(seen);
 
       const res = await api('check_notifications', { markRead: false });
       notifPollFailureCount = 0;
-      bindBellButton();
+      bindHeaderControls();
       updateNotificationBadge(res.unreadCount ?? (res.notifications || []).length);
 
       const items = [];
@@ -563,7 +798,7 @@
       } catch {}
     }
     if ('Notification' in window && Notification.permission === 'granted') {
-      const targetUrl = notifRole === 'student' ? '/student.html' : '/parent.html';
+      const targetUrl = ROLE_HOME_URL[notifRole] || '/school.html';
       try {
         if ('serviceWorker' in navigator) {
           const reg = await navigator.serviceWorker.ready;
@@ -583,6 +818,8 @@
     el.innerHTML = `<div class="muted small" style="padding:14px 0">Loading updates…</div>`;
     let allRows = [];
     let activeCat = 'all';
+    let unreadOnly = false;
+    const cats = categoriesForRole(notifRole);
 
     async function load() {
       try {
@@ -596,17 +833,23 @@
     }
 
     function paint() {
-      const allowed = CATEGORY_GROUPS[activeCat];
-      const filtered = allowed ? allRows.filter(r => allowed.includes(String(r.status || '').toLowerCase())) : allRows;
+      const catEntry = cats.find(c => c[0] === activeCat) || cats[0];
+      const allowed = catEntry[2];
+      let filtered = allowed ? allRows.filter(r => allowed.includes(String(r.status || '').toLowerCase())) : allRows;
+      if (unreadOnly) filtered = filtered.filter(r => !r.is_read);
       const unreadIds = allRows.filter(r => !r.is_read).map(r => r.id);
-      const cats = [
-        ['all', 'All'], ['attendance', 'Attendance'], ['marks', 'Marks & Exams'],
-        ['studies', 'Studies'], ['library', 'Library'], ['fees', 'Fees'], ['notices', 'Notices']
-      ];
+      const scopeHint = (notifRole === 'student' || notifRole === 'parent')
+        ? 'Attendance, marks, studies, library, fees and school notices appear here automatically.'
+        : 'Only important tasks, approvals, schedule changes and messages scoped to your role appear here.';
+
       el.innerHTML = `
         <div class="notif-toolbar">
-          <div class="notif-pills">${cats.map(([id, label]) => `<button type="button" class="pill-btn ${activeCat === id ? 'active' : ''}" data-ncat="${id}">${label}</button>`).join('')}</div>
-          ${unreadIds.length ? `<button type="button" class="btn secondary small-btn" id="arix-mark-all-read">Mark all read (${unreadIds.length})</button>` : ''}
+          <div class="notif-pills">${cats.map(([id, label]) => `<button type="button" class="pill-btn ${activeCat === id ? 'active' : ''}" data-ncat="${id}">${esc(label)}</button>`).join('')}</div>
+          <div class="notif-toolbar-actions">
+            <button type="button" class="pill-btn ${unreadOnly ? 'active' : ''}" id="arix-notif-unread-toggle">Unread${unreadIds.length ? ` (${unreadIds.length})` : ''}</button>
+            <button type="button" class="btn secondary small-btn" id="arix-notif-refresh">Refresh</button>
+            ${unreadIds.length ? `<button type="button" class="btn secondary small-btn" id="arix-mark-all-read">Mark all read</button>` : ''}
+          </div>
         </div>
         ${filtered.length ? `<div class="notif-list">${filtered.map(n => {
           const badge = categoryBadge(n.status);
@@ -618,11 +861,16 @@
             <div class="notif-item-title">${esc(n.title)}</div>
             <div class="notif-item-body">${esc(n.body)}</div>
           </div>`;
-        }).join('')}</div>` : empty('No updates in this category', 'Updates for attendance, marks, studies, library, fees and notices will appear here automatically.')}`;
+        }).join('')}</div>` : empty(unreadOnly ? 'All caught up' : 'No updates in this category', scopeHint)}`;
 
       el.querySelectorAll('[data-ncat]').forEach(btn => {
         btn.addEventListener('click', () => { activeCat = btn.dataset.ncat; paint(); });
       });
+      el.querySelector('#arix-notif-unread-toggle')?.addEventListener('click', () => {
+        unreadOnly = !unreadOnly;
+        paint();
+      });
+      el.querySelector('#arix-notif-refresh')?.addEventListener('click', () => load());
       const markAll = el.querySelector('#arix-mark-all-read');
       if (markAll) {
         markAll.addEventListener('click', async () => {
@@ -655,14 +903,240 @@
   }
 
   function openNotifications() {
-    modal('School Notifications', `<div id="arix-notif-modal-body"></div>`);
+    const title = notifRole && !['student', 'parent'].includes(notifRole)
+      ? `${roleTitle(notifRole)} Notifications`
+      : 'School Notifications';
+    modal(title, `<div id="arix-notif-modal-body"></div>`);
     renderNotificationsPanel('arix-notif-modal-body');
   }
 
+  // ---- Quick Jump Command Palette (Ctrl+K / Cmd+K) ----
+  function quickJumpLinksForRole(role) {
+    const r = String(role || '').toLowerCase();
+    const common = [
+      { label: 'Notifications', sub: 'Open your role-scoped alerts and tasks', action: () => { closeModal(); openNotifications(); } },
+      { label: 'Account & Email Security', sub: 'Manage email OTP & sign-in access', href: '/account-access.html' },
+      { label: 'Sign Out All Devices', sub: 'Immediately revoke active sessions on every device', action: () => { closeModal(); signOutAllDevices(); } }
+    ];
+    if (r === 'principal') {
+      return [
+        { label: 'Principal Desk', sub: 'Overview, classes, teachers, students & report cards', href: '/principal.html' },
+        { label: 'School Operations Hub', sub: 'All school modules & staff account access', href: '/enterprise.html' },
+        { label: 'Fees & Payment Ledger', sub: 'Invoices, receipts and reconciliation', href: '/fees.html' },
+        { label: 'Staff & HR', sub: 'Leave requests, HR records and documents', href: '/staff.html' },
+        { label: 'Timetable & Substitutions', sub: 'Class schedules and coverage', href: '/timetable.html' },
+        { label: 'Admissions', sub: 'Enquiries, applications and campaigns', href: '/admissions.html' },
+        { label: 'Transport & Safety', sub: 'Routes, stops and transport incidents', href: '/transport.html' },
+        { label: 'Library', sub: 'Book catalogue and circulation', href: '/librarian.html' },
+        { label: 'Communications & Notices', sub: 'Circulars and internal staff messages', href: '/communications.html' },
+        { label: 'Performance Analytics', sub: 'School-wide and student analytics studio', href: '/analytics.html' },
+        { label: 'Admin & Security Controls', sub: 'Teacher edit permissions, parent links & bulk imports', href: '/admin.html' },
+        ...common
+      ];
+    }
+    if (r === 'teacher') {
+      return [
+        { label: 'Teacher Desk', sub: 'Attendance, assessments, remarks & report cards', href: '/teacher.html' },
+        { label: 'Period Attendance', sub: 'Mark period-wise attendance', href: '/enterprise.html?module=attendance_periods' },
+        { label: 'Timetable & Substitutions', sub: 'Your schedule and substitute duties', href: '/timetable.html' },
+        { label: 'Homework & Resources', sub: 'Assignments and learning materials', href: '/enterprise.html?module=homework' },
+        { label: 'Leave Requests', sub: 'Submit and track leave applications', href: '/enterprise.html?module=leave' },
+        { label: 'Staff Messages', sub: 'Role-scoped internal messages', href: '/enterprise.html?module=messages' },
+        { label: 'Performance Analytics', sub: 'Class and student analytics studio', href: '/analytics.html' },
+        ...common
+      ];
+    }
+    if (r === 'student' || r === 'parent') {
+      return [
+        { label: r === 'student' ? 'Student Portal' : 'Parent Portal', sub: 'Attendance, marks, report cards & updates', href: ROLE_HOME_URL[r] },
+        { label: 'Fees & Receipts', sub: 'View fee status and payment history', href: '/fees.html' },
+        ...common
+      ];
+    }
+    return [
+      { label: `${roleTitle(r)} Workspace`, sub: 'Your primary department portal', href: ROLE_HOME_URL[r] || '/enterprise.html' },
+      { label: 'All School Operations', sub: 'Browse modules available to your role', href: '/enterprise.html' },
+      { label: 'Leave Requests', sub: 'Submit and track your leave requests', href: '/enterprise.html?module=leave' },
+      { label: 'Staff Messages', sub: 'Role-scoped internal messages', href: '/enterprise.html?module=messages' },
+      ...common
+    ];
+  }
+
+  function openQuickJump() {
+    const links = quickJumpLinksForRole(notifRole);
+    const body = `
+      <div class="quick-jump-wrap">
+        <input type="search" id="arix-qj-input" class="quick-jump-input" placeholder="Jump to a workspace, module or action…" autocomplete="off" aria-label="Quick jump search">
+        <div id="arix-qj-list" class="quick-jump-list"></div>
+      </div>`;
+    modal('Quick Jump', body);
+    const input = document.getElementById('arix-qj-input');
+    const listEl = document.getElementById('arix-qj-list');
+
+    let activeIdx = 0;
+    let currentMatched = links;
+    function activate(target) {
+      if (!target) return;
+      if (typeof target.action === 'function') target.action();
+      else if (target.href) location.href = safeHref(target.href);
+    }
+    function syncHighlight() {
+      listEl.querySelectorAll('[data-qj-idx]').forEach(btn => {
+        const isSel = Number(btn.dataset.qjIdx) === activeIdx;
+        btn.classList.toggle('qj-active', isSel);
+        if (isSel) btn.scrollIntoView({ block: 'nearest' });
+      });
+    }
+    function render(term = '') {
+      const q = term.trim().toLowerCase();
+      currentMatched = q ? links.filter(l => `${l.label} ${l.sub}`.toLowerCase().includes(q)) : links;
+      activeIdx = 0;
+      listEl.innerHTML = currentMatched.length
+        ? currentMatched.map((item, idx) => `<button type="button" class="quick-jump-item ${idx === 0 ? 'qj-active' : ''}" data-qj-idx="${idx}"><strong>${esc(item.label)}</strong><span>${esc(item.sub)}</span></button>`).join('')
+        : empty('No matching workspace', 'Try another keyword.');
+      listEl.querySelectorAll('[data-qj-idx]').forEach(btn => {
+        btn.addEventListener('click', () => activate(currentMatched[Number(btn.dataset.qjIdx)]));
+      });
+    }
+    input.addEventListener('input', () => render(input.value));
+    input.addEventListener('keydown', e => {
+      if (!currentMatched.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); activeIdx = (activeIdx + 1) % currentMatched.length; syncHighlight(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); activeIdx = (activeIdx - 1 + currentMatched.length) % currentMatched.length; syncHighlight(); }
+      else if (e.key === 'Enter') { e.preventDefault(); activate(currentMatched[activeIdx]); }
+    });
+    render('');
+    setTimeout(() => input.focus(), 20);
+  }
+
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k' && notifRole) {
+      e.preventDefault();
+      if (window.ArixV2 && typeof window.ArixV2.openCommandCentre === 'function') window.ArixV2.openCommandCentre(); else openQuickJump();
+    }
+  });
+
+  // Production offline/online resilience indicator + service worker registration
+  function syncOnlineBanner() {
+    if (!document.body) return;
+    const existing = document.getElementById('arix-offline-banner');
+    if (navigator.onLine === false) {
+      emitConnectivity('offline');
+      if (!existing) {
+        const bar = document.createElement('div');
+        bar.id = 'arix-offline-banner';
+        bar.className = 'offline-banner';
+        bar.setAttribute('role', 'status');
+        bar.innerHTML = '<span>You are offline. Unfinished drafts are saved safely on this device.</span> <button type="button" id="arix-retry-conn" style="margin-left:10px;padding:4px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.5);background:rgba(255,255,255,.15);color:#fff;font-weight:700;cursor:pointer">Retry</button>';
+        document.body.appendChild(bar);
+        bar.querySelector('#arix-retry-conn')?.addEventListener('click', () => {
+          if (navigator.onLine) { syncOnlineBanner(); location.reload(); }
+          else toast('Still offline. Check Wi-Fi or mobile data.', 'error');
+        });
+      }
+    } else {
+      emitConnectivity('online');
+      if (existing) {
+        existing.remove();
+        toast('Connection restored — you can save your work now.', 'success');
+      }
+    }
+  }
+  window.addEventListener('offline', syncOnlineBanner);
+  window.addEventListener('online', syncOnlineBanner);
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    });
+  }
+  window.addEventListener('unhandledrejection', event => {
+    const msg = event?.reason?.message;
+    if (msg && /Network|timed out|Session/i.test(String(msg))) {
+      event.preventDefault();
+      toast(msg, 'error');
+    }
+  });
+  document.addEventListener('DOMContentLoaded', () => { if (navigator.onLine === false) syncOnlineBanner(); });
+
+  function safeSpreadsheetCell(val) {
+    const s = String(val == null ? '' : val);
+    return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+  }
+
+  function downloadExcel(filename, sheetName, rows) {
+    const safeSheet = String(sheetName || 'Data').replace(/[\\/?*\[\]:]/g, '').slice(0, 31) || 'Data';
+    const xmlRows = (rows || []).map(row =>
+      '<Row>' + (row || []).map(cell => {
+        const isNum = typeof cell === 'number' && Number.isFinite(cell);
+        const val = isNum ? String(cell) : esc(safeSpreadsheetCell(cell));
+        return '<Cell><Data ss:Type="' + (isNum ? 'Number' : 'String') + '">' + val + '</Data></Cell>';
+      }).join('') + '</Row>'
+    ).join('');
+    const xml = '<?xml version="1.0" encoding="UTF-8"?><?mso-application progid="Excel.Sheet"?>' +
+      '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">' +
+      '<Worksheet ss:Name="' + esc(safeSheet) + '"><Table>' + xmlRows + '</Table></Worksheet></Workbook>';
+    const fname = filename.endsWith('.xls') ? filename : filename.replace(/\.[^.]+$/, '') + '.xls';
+    const blob = new Blob([xml], { type: 'application/vnd.ms-excel;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = fname;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+  }
+
+  function undoToast(message, onUndo) {
+    if (!toastRoot.isConnected && document.body) document.body.appendChild(toastRoot);
+    const node = document.createElement('div');
+    node.className = 'toast success';
+    node.setAttribute('role', 'status');
+    node.innerHTML = '<span>' + esc(message) + '</span> <button type="button" class="btn secondary small-btn" style="margin-left:10px;padding:3px 10px;min-height:26px">Undo</button>';
+    let done = false;
+    const dismiss = () => { if (done) return; done = true; node.remove(); };
+    node.querySelector('button').addEventListener('click', async e => {
+      e.stopPropagation();
+      dismiss();
+      try { await onUndo(); } catch (err) { toast(err?.message || 'Could not undo.', 'error'); }
+    });
+    toastRoot.appendChild(node);
+    setTimeout(dismiss, 7500);
+  }
+
+  function rememberContext(key, value) {
+    try {
+      const ctx = JSON.parse(localStorage.getItem('arix_smart_ctx') || '{}');
+      ctx[key] = value;
+      localStorage.setItem('arix_smart_ctx', JSON.stringify(ctx));
+    } catch {}
+  }
+
+  function getContext(key, fallback = '') {
+    try {
+      const ctx = JSON.parse(localStorage.getItem('arix_smart_ctx') || '{}');
+      return ctx[key] !== undefined && ctx[key] !== null ? ctx[key] : fallback;
+    } catch { return fallback; }
+  }
+
+  function saveDraft(key, data) {
+    try { localStorage.setItem('arix_draft_' + key, JSON.stringify({ ts: Date.now(), data })); } catch {}
+  }
+
+  function loadDraft(key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem('arix_draft_' + key) || 'null');
+      if (!raw || Date.now() - raw.ts > 7 * 86400 * 1000) return null;
+      return raw.data;
+    } catch { return null; }
+  }
+
+  function clearDraft(key) {
+    try { localStorage.removeItem('arix_draft_' + key); } catch {}
+  }
+
   window.Arix = {
-    api, auth, modules, toast, esc, initials, dateDisplay, timeAgo, today, percent,
+    api, auth, modules, v2, toast, undoToast, downloadExcel, rememberContext, getContext, saveDraft, loadDraft, clearDraft, getConnectivityState: () => connState, esc, initials, dateDisplay, timeAgo, today, percent,
     schoolLabel, roleTitle, setBusy, modal, closeModal, credentialModal, credentialExportModal,
     printHtml, downloadWord, empty, lineChart, barChart, parseCsv, downloadCsv, navShell,
-    signOut, initNotifications, openNotifications, renderNotificationsPanel, updateNotificationBadge
+    safeHref, signOut, signOutAllDevices, initNotifications, openNotifications, renderNotificationsPanel, updateNotificationBadge,
+    openQuickJump
   };
 })();

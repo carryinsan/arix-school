@@ -3,10 +3,11 @@ const crypto = require('node:crypto');
 const {
   fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin,
   clientIp, rateLimit, hashPassword, randomId, randomPassword,
-  getSessionUser, requireUser, textField, validUuid, audit, sendError
+  getSessionUser, requireUser, textField, safeSearchToken, validUuid, strictIsoDateTime, audit, sendError
 } = require('../lib/security');
 const {
   notifyStudentsAndParents,
+  notifyRoles,
   notifyForModuleRecord,
   safeText
 } = require('../lib/notifications');
@@ -30,7 +31,7 @@ const MODULE_SCHEMAS = {
   report_cards: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { student_id: UUID(true), academic_year: S(2, 30, true), term: S(1, 80, true), grade: S(0, 24), remarks: S(0, 4000), status: E(['draft', 'moderation', 'published', 'withdrawn']) } },
   resources: { roles: ['principal', 'teacher', 'student', 'parent', 'staff'], fields: { subject: S(1, 100), class_id: UUID(), file_url: URL(true), resource_type: E(['worksheet', 'notes', 'video', 'link', 'document', 'other'], true), audience: E(['class', 'school', 'student', 'parent']) } },
   remedial: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { student_id: UUID(true), subject: S(1, 100, true), goals: S(1, 3000, true), plan: S(1, 6000, true), start_date: D(), review_date: D(), status: E(['planned', 'active', 'review', 'completed']) } },
-  inventory: { roles: ['principal', 'librarian', 'staff'], fields: { item_code: S(1, 80), category: S(1, 100, true), quantity: N(true, 0, 10000000), location: S(1, 120, true), condition: E(['new', 'good', 'fair', 'needs_repair', 'retired']), purchase_date: D(), purchase_cost: N(false, 0, 1000000000), supplier: S(0, 180), approval_status: E(['pending', 'approved', 'rejected']) } },
+  inventory: { roles: ['principal', 'librarian', 'staff'], fields: { item_code: S(1, 80), category: S(1, 100, true), quantity: N(true, 0, 10000000), min_stock_level: N(false, 0, 10000000), location: S(1, 120, true), condition: E(['new', 'good', 'fair', 'needs_repair', 'retired']), purchase_date: D(), purchase_cost: N(false, 0, 1000000000), supplier: S(0, 180), approval_status: E(['pending', 'approved', 'rejected']), maintenance_notes: S(0, 2000) } },
   visitors: { roles: ['principal', 'staff'], fields: { visitor_name: S(1, 120, true), phone: S(1, 32), purpose: S(1, 1000, true), host_name: S(1, 120), appointment_at: DT(), checkin_at: DT(), checkout_at: DT() } },
   website_content: { roles: ['principal', 'admissions_officer'], fields: { slug: S(1, 120, true), content: S(1, 16000, true), published: B(), page_title: S(1, 180) } },
   certificates: { roles: ['principal', 'admissions_officer', 'student', 'parent'], fields: { student_id: UUID(true), certificate_type: S(1, 100, true), certificate_number: S(1, 100, true), issue_date: D(true), template_key: S(0, 100), status: E(['draft', 'issued', 'revoked']) } },
@@ -46,7 +47,16 @@ const MODULE_SCHEMAS = {
   student_portfolios: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { student_id: UUID(true), description: S(0, 5000), artifact_url: URL(), category: S(1, 100, true), submitted_at: DT(), reviewed_by: UUID() } },
   library_events: { roles: ['principal', 'librarian'], fields: { category: S(1, 80, true), event_date: D(true), description: S(0, 3000), capacity: N(false, 0, 10000), status: E(['planned', 'open', 'completed', 'cancelled']) } },
   clubs: { roles: ['principal', 'teacher', 'staff'], fields: { category: S(1, 80, true), supervisor: S(1, 120), meeting_schedule: S(0, 500), registration_limit: N(false, 0, 10000), status: E(['active', 'paused', 'closed']) } },
-  substitutions: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { class_id: UUID(true), subject: S(1, 100, true), absent_teacher: S(1, 120, true), substitute_teacher: S(1, 120, true), substitution_date: D(true), period_label: S(1, 40, true), notes: S(0, 1000) } }
+  substitutions: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { class_id: UUID(true), subject: S(1, 100, true), absent_teacher: S(1, 120, true), substitute_teacher: S(1, 120, true), substitution_date: D(true), period_label: S(1, 40, true), notes: S(0, 1000) } },
+  homework_submissions: { roles: ['principal', 'teacher', 'student', 'parent'], fields: { homework_id: UUID(true), class_id: UUID(true), student_id: UUID(true), submission_text: S(0, 8000), submission_url: URL(), submitted_at: DT(), marks: N(false, 0, 10000), max_marks: N(false, 0, 10000), feedback: S(0, 4000), review_status: E(['submitted', 'reviewed', 'needs_correction', 'returned']) } },
+  parent_requests: { roles: ['principal', 'parent', 'student', 'hr_manager', 'admissions_officer'], fields: { student_id: UUID(true), request_type: E(['absence_notice', 'leave_request', 'contact_correction', 'certificate_request', 'ptm_request'], true), request_date: D(), end_date: D(), details: S(1, 4000, true), requested_value: S(0, 500), approval_status: E(['pending', 'approved', 'rejected']), reviewer_note: S(0, 2000) } },
+  student_followups: { roles: ['principal', 'teacher'], fields: { student_id: UUID(true), class_id: UUID(), reason: E(['repeated_absence', 'declining_marks', 'missing_assignments', 'incomplete_assessments', 'other'], true), note: S(1, 4000, true), followup_status: E(['open', 'in_progress', 'resolved']) } },
+  fee_templates: { roles: ['principal', 'accountant'], fields: { fee_head: S(1, 100, true), amount: N(true, 0.01, 1000000000), discount_amount: N(false, 0, 1000000000), frequency: E(['one_time', 'monthly', 'quarterly', 'termly', 'annual']), due_day: N(false, 1, 31), class_id: UUID(), academic_year: S(2, 30), notes: S(0, 2000) } },
+  library_reservations: { roles: ['principal', 'librarian', 'student', 'parent'], fields: { book_id: UUID(true), book_title: S(1, 200), student_id: UUID(true), reserved_date: D(), reservation_status: E(['waiting', 'ready', 'fulfilled', 'cancelled']), notes: S(0, 1000) } },
+  inventory_movements: { roles: ['principal', 'librarian', 'staff'], fields: { item_id: UUID(true), item_name: S(1, 180, true), movement_type: E(['received', 'issued', 'returned', 'damaged', 'adjustment'], true), quantity_delta: N(true, -1000000, 1000000), balance_after: N(false, 0, 10000000), actor_name: S(0, 120), counterparty: S(0, 180), notes: S(0, 2000) } },
+  certificate_templates: { roles: ['principal', 'admissions_officer'], fields: { certificate_type: S(1, 100, true), template_key: S(1, 100, true), header_text: S(0, 300), body_template: S(1, 8000, true), signatory_title: S(0, 120), status: E(['active', 'draft', 'archived']) } },
+  notification_preferences: { roles: ['principal', 'teacher', 'student', 'parent', 'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'], fields: { user_id: UUID(true), important_alerts: B(), routine_updates: B(), digest_frequency: E(['instant', 'daily', 'weekly', 'off']), reminder_frequency: E(['all', 'important_only', 'daily_digest', 'off']) } },
+  attendance_corrections: { roles: ['principal', 'teacher'], fields: { class_id: UUID(true), student_id: UUID(true), attendance_date: D(true), old_status: S(0, 20), new_status: E(['present', 'absent', 'late', 'excused'], true), reason: S(3, 500, true), corrected_by_name: S(0, 120) } }
 };
 
 function S(min = 0, max = 160, required = false) { return { type: 'string', max, min, required }; }
@@ -69,19 +79,28 @@ const WRITE_ROLES = {
   report_cards: ['principal', 'teacher'], resources: ['principal', 'teacher'], remedial: ['principal', 'teacher'], inventory: ['principal', 'librarian', 'staff'], visitors: ['principal', 'staff'],
   website_content: ['principal', 'admissions_officer'], certificates: ['principal', 'admissions_officer'], events: ['principal', 'teacher', 'staff'], hostel: ['principal', 'staff'],
   canteen: ['principal', 'accountant', 'staff'], health_incidents: ['principal'], alumni: ['principal', 'admissions_officer'], campuses: ['principal'], documents: ['principal', 'teacher', 'hr_manager', 'admissions_officer', 'staff'],
-  calendar: ['principal', 'teacher', 'staff', 'hr_manager', 'transport_manager'], holidays: ['principal'], student_portfolios: ['principal', 'teacher', 'student'], library_events: ['principal', 'librarian'], clubs: ['principal', 'teacher', 'staff'], substitutions: ['principal', 'teacher']
+  calendar: ['principal', 'teacher', 'staff', 'hr_manager', 'transport_manager'], holidays: ['principal'], student_portfolios: ['principal', 'teacher', 'student'], library_events: ['principal', 'librarian'], clubs: ['principal', 'teacher', 'staff'], substitutions: ['principal', 'teacher'],
+  homework_submissions: ['principal', 'teacher', 'student'],
+  parent_requests: ['principal', 'parent', 'hr_manager', 'admissions_officer'],
+  student_followups: ['principal', 'teacher'],
+  fee_templates: ['principal', 'accountant'],
+  library_reservations: ['principal', 'librarian', 'student', 'parent'],
+  inventory_movements: ['principal', 'librarian', 'staff'],
+  certificate_templates: ['principal', 'admissions_officer'],
+  notification_preferences: ['principal', 'teacher', 'student', 'parent', 'librarian', 'accountant', 'transport_manager', 'hr_manager', 'admissions_officer', 'staff'],
+  attendance_corrections: ['principal', 'teacher']
 };
 const ROLE_MODULES = {
   principal: Object.keys(MODULE_SCHEMAS).concat(['fees', 'library', 'attendance_periods']),
-  teacher: ['academic_years', 'terms', 'timetable', 'homework', 'announcements', 'messages', 'leave', 'syllabus', 'question_bank', 'report_cards', 'resources', 'remedial', 'calendar', 'holidays', 'student_portfolios', 'substitutions', 'attendance_periods'],
-  student: ['timetable', 'homework', 'announcements', 'calendar', 'holidays', 'resources', 'report_cards', 'remedial', 'student_portfolios', 'transport', 'certificates', 'documents', 'substitutions', 'fees', 'library'],
-  parent: ['timetable', 'homework', 'announcements', 'calendar', 'holidays', 'resources', 'report_cards', 'remedial', 'documents', 'certificates', 'substitutions', 'transport', 'fees', 'library'],
-  librarian: ['announcements', 'inventory', 'library_events', 'library'],
-  accountant: ['expenses', 'fees', 'canteen'],
-  transport_manager: ['transport', 'transport_incidents', 'announcements', 'calendar'],
-  hr_manager: ['staff_hr', 'leave', 'documents', 'announcements', 'calendar'],
-  admissions_officer: ['admissions', 'admission_campaigns', 'website_content', 'certificates', 'documents', 'alumni'],
-  staff: ['announcements', 'leave', 'documents', 'calendar', 'visitors', 'events', 'inventory', 'canteen', 'timetable', 'homework']
+  teacher: ['academic_years', 'terms', 'timetable', 'homework', 'homework_submissions', 'student_followups', 'attendance_corrections', 'announcements', 'messages', 'leave', 'syllabus', 'question_bank', 'report_cards', 'resources', 'remedial', 'calendar', 'holidays', 'student_portfolios', 'substitutions', 'attendance_periods', 'notification_preferences'],
+  student: ['timetable', 'homework', 'homework_submissions', 'announcements', 'calendar', 'holidays', 'resources', 'report_cards', 'remedial', 'student_portfolios', 'transport', 'certificates', 'documents', 'substitutions', 'fees', 'library', 'library_reservations', 'parent_requests', 'notification_preferences'],
+  parent: ['timetable', 'homework', 'homework_submissions', 'parent_requests', 'announcements', 'calendar', 'holidays', 'resources', 'report_cards', 'remedial', 'documents', 'certificates', 'substitutions', 'transport', 'fees', 'library', 'library_reservations', 'notification_preferences'],
+  librarian: ['announcements', 'inventory', 'inventory_movements', 'library_events', 'library', 'library_reservations', 'notification_preferences'],
+  accountant: ['expenses', 'fees', 'fee_templates', 'canteen', 'notification_preferences'],
+  transport_manager: ['transport', 'transport_incidents', 'announcements', 'calendar', 'notification_preferences'],
+  hr_manager: ['staff_hr', 'leave', 'documents', 'announcements', 'calendar', 'parent_requests', 'notification_preferences'],
+  admissions_officer: ['admissions', 'admission_campaigns', 'website_content', 'certificates', 'certificate_templates', 'documents', 'alumni', 'parent_requests', 'notification_preferences'],
+  staff: ['announcements', 'leave', 'documents', 'calendar', 'visitors', 'events', 'inventory', 'inventory_movements', 'canteen', 'timetable', 'homework', 'notification_preferences']
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -223,8 +242,14 @@ function sanitizeRowForFamily(row) {
 
 async function assertModuleRowScope(db, user, row, write = false) {
   if (user.role === 'principal') return;
-  if (user.role === 'student' || user.role === 'parent') {
-    if (write && user.role === 'parent') fail(403, 'Family accounts are read-only for school records.');
+  if (row.module_key === 'notification_preferences' && row.created_by !== user.id) {
+    fail(403, 'You may only access your own notification preferences.');
+  }
+  if (moduleKey === 'notification_preferences') {
+    q = q.eq('created_by', user.id);
+  } else if (user.role === 'student' || user.role === 'parent') {
+    if (write && user.role === 'parent' && !['parent_requests', 'library_reservations', 'notification_preferences'].includes(row.module_key)) fail(403, 'Family accounts are read-only for school records.');
+    if (write && user.role === 'student' && !['student_portfolios', 'homework_submissions', 'library_reservations', 'notification_preferences'].includes(row.module_key)) fail(403, 'Students cannot modify this record.');
     if (row.status === 'archived') fail(403, 'Archived records are not visible to student or family accounts.');
     const dataStatus = String(row.data?.status || '').toLowerCase();
     // Strict visibility filtering: never leak drafts, moderation, or withdrawn records
@@ -270,10 +295,13 @@ async function assertModuleRowScope(db, user, row, write = false) {
 
 function cursorEncode(row) { return Buffer.from(`${row.created_at}|${row.id}`, 'utf8').toString('base64url'); }
 function cursorDecode(cursor) {
-  if (!cursor) return null;
+  if (!cursor || typeof cursor !== 'string' || cursor.length > 200) return null;
   try {
-    const [createdAt, id] = Buffer.from(String(cursor), 'base64url').toString('utf8').split('|');
-    if (!Number.isFinite(Date.parse(createdAt)) || !UUID_RE.test(id)) return null;
+    const parts = Buffer.from(cursor, 'base64url').toString('utf8').split('|');
+    if (parts.length !== 2) return null;
+    const createdAt = strictIsoDateTime(parts[0]);
+    const id = parts[1];
+    if (!createdAt || !UUID_RE.test(id)) return null;
     return { createdAt, id };
   } catch { return null; }
 }
@@ -369,6 +397,27 @@ async function createModuleRecord(db, user, body) {
   if (moduleKey === 'student_portfolios' && user.role === 'student' && data.student_id !== user.id) {
     fail(403, 'Students may only submit work to their own portfolio.');
   }
+  if (moduleKey === 'homework_submissions' && user.role === 'student') {
+    if (data.student_id !== user.id) fail(403, 'Students may only submit their own homework.');
+    delete data.marks;
+    delete data.feedback;
+    data.review_status = 'submitted';
+    if (!data.submitted_at) data.submitted_at = new Date().toISOString();
+  }
+  if (moduleKey === 'parent_requests' && user.role === 'parent') {
+    const linked = await linkedStudentIds(db, user);
+    if (!linked.includes(data.student_id)) fail(403, 'You may only submit requests for your linked children.');
+    data.approval_status = 'pending';
+    delete data.reviewer_note;
+  }
+  if (moduleKey === 'library_reservations' && (user.role === 'student' || user.role === 'parent')) {
+    const linked = await linkedStudentIds(db, user);
+    if (!linked.includes(data.student_id)) fail(403, 'You may only reserve books for your linked student account.');
+    data.reservation_status = 'waiting';
+  }
+  if (moduleKey === 'notification_preferences') {
+    data.user_id = user.id;
+  }
   const { data: row, error } = await db.from('school_module_records').insert({
     school_id: user.school_id,
     module_key: moduleKey,
@@ -386,7 +435,7 @@ async function createModuleRecord(db, user, body) {
   }
   await audit(db, user, 'module_record_created', moduleKey, row.id, { version: row.version });
   // Dispatch privacy-filtered student & parent notifications when applicable
-  await notifyForModuleRecord(db, user.school_id, moduleKey, row, false);
+  await notifyForModuleRecord(db, user.school_id, moduleKey, row, false, user);
   return row;
 }
 
@@ -458,7 +507,7 @@ async function updateModuleRecord(db, user, body) {
     if (error) throw new Error('module record update failed');
     if (updated) {
       await audit(db, user, 'module_record_updated', row.module_key, id, { version: updated.version, mergedFromVersion: expected, mergeAttempt: attempt + 1 });
-      await notifyForModuleRecord(db, user.school_id, row.module_key, updated, true);
+      await notifyForModuleRecord(db, user.school_id, row.module_key, updated, true, user);
       return updated;
     }
 
@@ -489,6 +538,96 @@ async function archiveModuleRecord(db, user, body) {
   if (!data) fail(409, 'This record was updated at the same time as your archive request. Refresh and retry.');
   await audit(db, user, 'module_record_archived', row.module_key, id, { version: data.version, requestedFromVersion: expected });
   return { ok: true, version: data.version };
+}
+
+async function restoreModuleRecord(db, user, body) {
+  const id = textField(body.id, 'Record ID', 36, 36);
+  if (!validUuid(id)) fail(400, 'Record ID is invalid.');
+  const row = await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record restore');
+  if (!row) fail(404, 'Record not found.');
+  ensureModuleAccess(user, row.module_key, true);
+  await assertModuleRowScope(db, user, row, true);
+  if (row.status !== 'archived') return { ok: true, version: row.version, status: row.status };
+  const targetStatus = body.status ? textField(body.status, 'Status', 1, 40) : 'active';
+  const { data, error } = await db.from('school_module_records').update({
+    status: targetStatus, updated_by: user.id, updated_at: new Date().toISOString(), version: row.version + 1
+  }).eq('id', id).eq('school_id', user.school_id).eq('version', row.version).select('id,version,status').maybeSingle();
+  if (error) throw new Error('module record restore failed');
+  if (!data) fail(409, 'This record changed while restoring. Refresh and retry.');
+  await audit(db, user, 'module_record_restored', row.module_key, id, { version: data.version, status: targetStatus });
+  return { ok: true, version: data.version, status: data.status };
+}
+
+async function listRecordRevisions(db, user, body) {
+  const id = textField(body.id, 'Record ID', 36, 36);
+  if (!validUuid(id)) fail(400, 'Record ID is invalid.');
+  const row = await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record revisions');
+  if (!row) fail(404, 'Record not found.');
+  ensureModuleAccess(user, row.module_key, false);
+  await assertModuleRowScope(db, user, row, false);
+  const revs = await qRows(
+    db.from('school_module_record_revisions').select('id,version,title,status,data,changed_by,created_at')
+      .eq('school_id', user.school_id).eq('record_id', id).order('version', { ascending: false }).limit(50),
+    'record revisions'
+  );
+  return { ok: true, current: { id: row.id, version: row.version, title: row.title, status: row.status, updated_at: row.updated_at }, revisions: revs };
+}
+
+async function feeBulkCreateInvoice(db, user, body) {
+  requireUser(user, ['principal', 'accountant']);
+  await rateLimit(`fees:bulk:${user.id}`, 20, 3600);
+  const classId = textField(body.classId, 'Class ID', 36, 36);
+  if (!validUuid(classId)) fail(400, 'Choose a valid class.');
+  const cls = await qOne(db.from('school_classes').select('id,name,section').eq('id', classId).eq('school_id', user.school_id).maybeSingle(), 'bulk invoice class');
+  if (!cls) fail(404, 'Class not found.');
+  const feeHead = textField(body.feeHead, 'Fee category', 1, 100);
+  const academicYear = textField(body.academicYear, 'Academic year', 2, 30);
+  const amount = Number(body.amount);
+  const discount = body.discount === undefined || body.discount === '' ? 0 : Number(body.discount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000000) fail(400, 'Invoice amount must be greater than zero.');
+  if (!Number.isFinite(discount) || discount < 0 || discount > amount) fail(400, 'Discount must be between zero and the gross fee.');
+  const dueDate = textField(body.dueDate, 'Due date', 10, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || new Date(`${dueDate}T00:00:00Z`).toISOString().slice(0, 10) !== dueDate) fail(400, 'Due date is invalid.');
+  const notes = body.notes ? textField(body.notes, 'Notes', 0, 2000) : '';
+  const profiles = await qRows(db.from('student_profiles').select('user_id').eq('school_id', user.school_id).eq('class_id', classId).limit(300), 'class students');
+  const ids = profiles.map(p => p.user_id);
+  if (!ids.length) fail(400, 'This class has no enrolled students yet.');
+  const activeStudents = await qRows(db.from('school_users').select('id').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).in('id', ids).limit(300), 'active class students');
+  const activeIds = activeStudents.map(s => s.id);
+  if (!activeIds.length) fail(400, 'This class has no active student accounts.');
+  const rows = activeIds.map(studentId => ({
+    school_id: user.school_id,
+    student_id: studentId,
+    invoice_no: randomId('ARX-FEE-', 6),
+    academic_year: academicYear,
+    fee_head: feeHead,
+    amount: Math.round(amount * 100) / 100,
+    discount_amount: Math.round(discount * 100) / 100,
+    due_date: dueDate,
+    notes,
+    created_by: user.id
+  }));
+  const { data: inserted, error } = await db.from('fee_invoices').insert(rows).select('id,student_id,invoice_no');
+  if (error) throw new Error('Bulk fee invoice generation failed');
+  await audit(db, user, 'fee_bulk_invoices_created', 'class', classId, { count: inserted.length, feeHead, academicYear, amount, dueDate });
+  const netAmount = Math.round((amount - discount) * 100) / 100;
+  try {
+    await notifyStudentsAndParents(db, {
+      schoolId: user.school_id,
+      studentIds: activeIds,
+      category: 'fees',
+      eventDate: dueDate,
+      buildForStudent: () => ({
+        title: `Fee Invoice Issued: ${feeHead}`,
+        body: `A fee invoice for ₹${netAmount.toFixed(2)} (${academicYear}) is due on ${dueDate}.`
+      }),
+      buildForParent: ({ studentName, classLabel }) => ({
+        title: `Fee Invoice Issued: ${studentName}`,
+        body: `${feeHead} invoice for ${studentName} (${classLabel}) of ₹${netAmount.toFixed(2)} is due on ${dueDate}.`
+      })
+    });
+  } catch {}
+  return { ok: true, createdCount: inserted.length, className: `${cls.name}${cls.section ? ' · ' + cls.section : ''}` };
 }
 
 async function createAccount(db, user, body) {
@@ -676,6 +815,14 @@ async function feeRecordPayment(db, user, body) {
     throw new Error('Payment recording failed');
   }
   await audit(db, user, 'fee_payment_recorded', 'fee_payment', data.id, { invoiceId, amount, method, status: 'pending' });
+  await notifyRoles(db, {
+    schoolId: user.school_id,
+    roles: ['principal', 'accountant'],
+    excludeUserId: user.id,
+    category: 'finance',
+    title: 'Fee Payment Pending Verification',
+    body: `${safeText(user.full_name, 80)} recorded a pending ${method.replace('_', ' ')} payment of ₹${Number(amount).toFixed(2)}. Verify and confirm in Fees.`
+  });
   return { ok: true, payment: data, message: 'Payment recorded as pending. Confirm it only after the cash, cheque or bank transfer has actually been verified.' };
 }
 
@@ -720,6 +867,14 @@ async function feeConfirmPayment(db, user, body) {
             body: `Payment of ₹${amt} for ${studentName} (${head} · ${invNo}) has been confirmed.`
           })
         });
+        await notifyRoles(db, {
+          schoolId: user.school_id,
+          roles: ['principal', 'accountant'],
+          excludeUserId: user.id,
+          category: 'finance',
+          title: `Fee Payment Confirmed (${invNo})`,
+          body: `${safeText(user.full_name, 80)} confirmed ₹${amt} for ${head} (${invNo}).`
+        });
       }
     }
   } catch {}
@@ -730,8 +885,8 @@ async function libraryBooks(db, user, body) {
   requireUser(user, ['principal', 'librarian']);
   let q = db.from('library_books').select('*').eq('school_id', user.school_id).order('title').limit(200);
   if (body.search) {
-    const s = textField(body.search, 'Search', 1, 100);
-    q = q.or(`title.ilike.%${s.replace(/[%_,]/g, ' ')}%,author.ilike.%${s.replace(/[%_,]/g, ' ')}%,isbn.ilike.%${s.replace(/[%_,]/g, ' ')}%`);
+    const s = safeSearchToken(body.search, 100);
+    if (s) q = q.or(`title.ilike.%${s}%,author.ilike.%${s}%,isbn.ilike.%${s}%`);
   }
   return { books: await qRows(q, 'library books') };
 }
@@ -979,13 +1134,34 @@ async function bootstrap(db, user) {
   const studentIds = filteredStudents.map(x => x.user_id);
   const names = studentIds.length ? await qRows(db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).eq('role', 'student').in('id', studentIds).limit(1000), 'student names') : [];
   const nm = new Map(names.map(x => [x.id, x]));
+  const canSeeStaff = ['principal', 'teacher', 'hr_manager', 'admissions_officer', 'transport_manager', 'accountant', 'librarian', 'staff'].includes(user.role);
+  const canSeeBooks = ['principal', 'librarian', 'student', 'parent'].includes(user.role);
+  const [staffRows, subjectRows, bookRows, routeRows] = await Promise.all([
+    canSeeStaff
+      ? qRows(db.from('school_users').select('id,full_name,role,login_id').eq('school_id', user.school_id).neq('role', 'student').eq('active', true).order('full_name').limit(500), 'staff directory').catch(() => [])
+      : Promise.resolve([]),
+    allowedClasses.length
+      ? qRows(db.from('school_subjects').select('id,name,class_id,teacher_id').eq('school_id', user.school_id).in('class_id', allowedClasses.map(c => c.id)).order('name').limit(500), 'subjects').catch(() => [])
+      : Promise.resolve([]),
+    canSeeBooks
+      ? qRows(db.from('library_books').select('id,title,author,isbn,available_copies,total_copies').eq('school_id', user.school_id).eq('status', 'active').order('title').limit(500), 'library books').catch(() => [])
+      : Promise.resolve([]),
+    ['principal', 'transport_manager', 'staff', 'student', 'parent'].includes(user.role)
+      ? qRows(db.from('school_module_records').select('id,title,data').eq('school_id', user.school_id).eq('module_key', 'transport').eq('status', 'active').limit(200), 'transport routes').catch(() => [])
+      : Promise.resolve([])
+  ]);
+  const uniqueRoutes = [...new Set(routeRows.map(r => r.data?.route_name).filter(Boolean))].sort();
   return {
     ok: true,
     school,
     user: { id: user.id, role: user.role, loginId: user.login_id, email: user.email, fullName: user.full_name },
     modules: schema,
     classes: allowedClasses,
-    students: filteredStudents.map(p => ({ ...p, ...nm.get(p.user_id) })).filter(x => x.id && x.active !== false)
+    students: filteredStudents.map(p => ({ ...p, ...nm.get(p.user_id) })).filter(x => x.id && x.active !== false),
+    staff: staffRows,
+    subjects: subjectRows,
+    books: bookRows,
+    routes: uniqueRoutes
   };
 }
 
@@ -1005,11 +1181,14 @@ async function handle(req, res) {
   if (action === 'create') return json(res, 201, { ok: true, record: await createModuleRecord(db, user, body) });
   if (action === 'update') return json(res, 200, { ok: true, record: await updateModuleRecord(db, user, body) });
   if (action === 'archive') return json(res, 200, { ok: true, ...await archiveModuleRecord(db, user, body) });
+  if (action === 'restore') return json(res, 200, await restoreModuleRecord(db, user, body));
+  if (action === 'revisions') return json(res, 200, await listRecordRevisions(db, user, body));
   if (action === 'create_account') return json(res, 201, await createAccount(db, user, body));
   if (action === 'set_user_email') return json(res, 200, await setUserEmail(db, user, body));
   if (action === 'list_accounts') return json(res, 200, await listAccounts(db, user));
   if (action === 'fee_list') return json(res, 200, { ok: true, ...await feeList(db, user, body) });
   if (action === 'fee_create_invoice') return json(res, 201, await feeCreateInvoice(db, user, body));
+  if (action === 'fee_bulk_invoice') return json(res, 201, await feeBulkCreateInvoice(db, user, body));
   if (action === 'fee_record_payment') return json(res, 201, await feeRecordPayment(db, user, body));
   if (action === 'fee_confirm_payment') return json(res, 200, await feeConfirmPayment(db, user, body));
   if (action === 'library_books') return json(res, 200, { ok: true, ...await libraryBooks(db, user, body) });

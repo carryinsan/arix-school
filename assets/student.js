@@ -120,7 +120,7 @@
         ${metric('Unread updates', counts.unreadNotifications ?? 0, 'New alerts for you')}
       </div>
       <section class="card" style="margin-top:18px">
-        <div class="card-head"><div><h3>Quick School Hub</h3><p class="small">Jump directly to your daily tasks</p></div><button type="button" class="btn secondary small-btn" id="stu-open-updates">All notifications</button></div>
+        <div class="card-head"><div><h3>Quick School Hub</h3><p class="small">Jump directly to your daily tasks</p></div><div class="view-actions"><button type="button" class="btn small-btn" id="stu-official-rc">Official Report Card</button><button type="button" class="btn secondary small-btn" id="stu-open-updates">All notifications</button></div></div>
         <div class="quick-hub">
           <a class="hub-tile" href="/academics.html?tab=homework"><strong>Homework</strong><span>Assignments &amp; due dates</span></a>
           <a class="hub-tile" href="/timetable.html"><strong>Timetable</strong><span>Daily classes &amp; rooms</span></a>
@@ -147,6 +147,9 @@
       </div>`;
 
     document.getElementById('stu-open-updates').addEventListener('click', () => show('updates'));
+    document.getElementById('stu-official-rc')?.addEventListener('click', () => {
+      if (window.ArixReportCard) ArixReportCard.openForSelf({ studentId: me.id, studentName: me.fullName, school, role: 'student' });
+    });
     Arix.barChart('student-overview-scores', s.scores.slice().sort((x, y) => String(x.assessment.assessment_date).localeCompare(String(y.assessment.assessment_date))).slice(-8).map(x => ({ label: x.assessment.name, value: Math.round(Number(x.obtained_marks) / Number(x.assessment.total_marks) * 100) })), { max: 100, suffix: '%' });
     const byDate = new Map();
     a.rows.forEach(x => {
@@ -181,7 +184,10 @@
     const s = scoreStats();
     root.innerHTML = head('Tests & exams', 'Review your subject marks, totals and the feedback attached to your assessments.') +
       `<div class="grid three">${metric('Average score', s.average === null ? '—' : `${s.average}%`, 'Across recorded assessments')}${metric('Score entries', s.count, 'Assessments with a mark entered')}${metric('Subjects represented', new Set(s.scores.map(x => x.assessment.subject)).size, 'Based on records submitted')}</div>
-      <section class="card" style="margin-top:18px"><div class="card-head"><div><h3>Your results</h3><p class="small">Marks shown as obtained / total. Your latest records appear first.</p></div><button type="button" class="btn secondary small-btn" id="export-results">Export CSV</button></div>${s.scores.length ? `<div class="table-wrap"><table><thead><tr><th>Assessment</th><th>Subject</th><th>Date</th><th>Marks</th><th>Percentage</th><th>Feedback</th></tr></thead><tbody>${s.scores.slice().sort((x, y) => String(y.assessment.assessment_date).localeCompare(String(x.assessment.assessment_date))).map(x => { const pct = Math.round(Number(x.obtained_marks) / Number(x.assessment.total_marks) * 100); return `<tr><td><span class="td-main">${Arix.esc(x.assessment.name)}</span><span class="td-sub">${Arix.esc(x.assessment.assessment_type)}</span></td><td>${Arix.esc(x.assessment.subject || '—')}</td><td>${Arix.dateDisplay(x.assessment.assessment_date)}</td><td><b>${Arix.esc(x.obtained_marks)} / ${Arix.esc(x.assessment.total_marks)}</b></td><td><span class="tag ${pct >= 75 ? 'green' : pct < 40 ? 'amber' : ''}">${pct}%</span></td><td>${Arix.esc(x.score_remarks || '—')}</td></tr>`; }).join('')}</tbody></table></div>` : Arix.empty('No assessment results yet', 'Once tests or exams are entered, your subject-wise results will appear here.')}</section>`;
+      <section class="card" style="margin-top:18px"><div class="card-head"><div><h3>Your results</h3><p class="small">Marks shown as obtained / total. Your latest records appear first.</p></div><div class="view-actions"><button type="button" class="btn small-btn" id="stu-results-rc">Official Report Card</button><button type="button" class="btn secondary small-btn" id="export-results">Export CSV</button></div></div>${s.scores.length ? `<div class="table-wrap"><table><thead><tr><th>Assessment</th><th>Subject</th><th>Date</th><th>Marks</th><th>Percentage</th><th>Feedback</th></tr></thead><tbody>${s.scores.slice().sort((x, y) => String(y.assessment.assessment_date).localeCompare(String(x.assessment.assessment_date))).map(x => { const pct = Math.round(Number(x.obtained_marks) / Number(x.assessment.total_marks) * 100); return `<tr><td><span class="td-main">${Arix.esc(x.assessment.name)}</span><span class="td-sub">${Arix.esc(x.assessment.assessment_type)}</span></td><td>${Arix.esc(x.assessment.subject || '—')}</td><td>${Arix.dateDisplay(x.assessment.assessment_date)}</td><td><b>${Arix.esc(x.obtained_marks)} / ${Arix.esc(x.assessment.total_marks)}</b></td><td><span class="tag ${pct >= 75 ? 'green' : pct < 40 ? 'amber' : ''}">${pct}%</span></td><td>${Arix.esc(x.score_remarks || '—')}</td></tr>`; }).join('')}</tbody></table></div>` : Arix.empty('No assessment results yet', 'Once tests or exams are entered, your subject-wise results will appear here.')}</section>`;
+    document.getElementById('stu-results-rc')?.addEventListener('click', () => {
+      if (window.ArixReportCard) ArixReportCard.openForSelf({ studentId: me.id, studentName: me.fullName, school, role: 'student' });
+    });
     document.getElementById('export-results').addEventListener('click', () => Arix.downloadCsv('my-results.csv', [['Assessment', 'Type', 'Subject', 'Date', 'Obtained', 'Total', 'Percent', 'Feedback'], ...s.scores.map(x => [x.assessment.name, x.assessment.assessment_type, x.assessment.subject, x.assessment.assessment_date, x.obtained_marks, x.assessment.total_marks, Math.round(Number(x.obtained_marks) / Number(x.assessment.total_marks) * 100) + '%', x.score_remarks || ''])]));
   }
 

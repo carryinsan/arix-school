@@ -1,0 +1,12 @@
+{
+  "name": "ArixSchool 2.0",
+  "short_name": "ArixSchool",
+  "description": "Speed-first school management workspace for principals, teachers, parents, and students.",
+  "start_url": "/mschool.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#1d4ed8",
+  "background_color": "#f6f7fb",
+  "categories": ["education", "productivity"]
+}
