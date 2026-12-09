@@ -851,6 +851,7 @@
           <tr style="background:#f8fafc;font-weight:700"><td colspan="2">Class Average</td>${colTotals.map(avg => `<td>${avg}</td>`).join('')}<td colspan="3"></td></tr>
         </tbody></table></div>
         <div class="v2-toolbar" style="margin-top:14px;justify-content:flex-end">
+          ${gb.draftCount ? `<span class="v2-badge warn">${gb.draftCount} unpublished draft mark(s) (hidden from families)</span>` : ''}
           <span id="v2-gb-dirty" class="v2-badge ${dirty.size ? 'warn' : 'ok'}">${dirty.size ? dirty.size + ' unsaved change(s)' : 'All saved'}</span>
           <button type="button" class="v2-pill-btn" id="v2-gb-save-draft">Save Draft</button>
           <button type="button" class="v2-pill-btn primary" id="v2-gb-save-final">Save &amp; Publish Marks</button>
@@ -937,13 +938,16 @@
       });
 
       async function saveGb(finalize) {
-        if (!dirty.size) { toast('No changed marks to save.'); return; }
+        if (!dirty.size && !(finalize && gb.draftCount > 0)) { toast('No changed marks to save.'); return; }
         if (body.querySelector('.v2-grid-cell.invalid')) { toast('Fix highlighted invalid marks before saving.', 'error'); return; }
         try {
           const res = await v2('gradebook_save', { classId: selectedClass, entries: [...dirty.values()], finalize });
-          toast(`Saved ${res.saved} mark(s)${finalize ? ' and published to students/parents.' : ' as draft.'}`, 'success');
-          dirty.clear();
-          paint();
+          if (res.warning) {
+            toast(res.warning, 'error');
+          } else {
+            toast(`Saved ${res.saved} mark(s)${finalize ? ' and published to students/parents.' : ' as private draft (hidden from students/parents).'}`, 'success');
+          }
+          await load();
         } catch (err) { toast(err.message, 'error'); }
       }
       body.querySelector('#v2-gb-save-draft')?.addEventListener('click', () => saveGb(false));
@@ -1097,7 +1101,7 @@
     let parsedRows = [];
     let validation = null;
 
-    const body = openOverlay('Import Data', 'Upload a CSV/TSV file or paste rows from Excel. Every row is checked for missing fields and duplicates before saving.', `
+    const body = openOverlay('Import Data', 'Upload an Excel (.xlsx) or CSV/TSV/TXT file, or paste rows directly. Every row is checked for missing fields and duplicates before atomic saving.', `
       <div class="v2-toolbar">
         <select id="v2-imp-type" class="v2-select">
           <option value="students">Students (full_name, roll_no, mobile, house)</option>
@@ -1109,7 +1113,7 @@
           <option value="library_books">Library Books (title, author, isbn, total_copies)</option>
         </select>
         <select id="v2-imp-class" class="v2-select">${classes.map(c => `<option value="${esc(c.id)}">${esc(c.name)}${c.section ? ' · ' + esc(c.section) : ''}</option>`).join('')}</select>
-        <input type="file" id="v2-imp-file" accept=".csv,.tsv,.txt" class="v2-input">
+        <input type="file" id="v2-imp-file" accept=".xlsx,.csv,.tsv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="v2-input">
       </div>
       <textarea id="v2-imp-paste" class="v2-input" style="width:100%;min-height:110px;font-family:monospace" placeholder="Paste CSV or Excel rows here (first row = column headers)…"></textarea>
       <div class="v2-toolbar" style="margin-top:10px">
@@ -1128,6 +1132,27 @@
     body.querySelector('#v2-imp-file').addEventListener('change', async e => {
       const f = e.target.files?.[0];
       if (!f) return;
+      if (/\.xlsx$/i.test(f.name) || f.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+        try {
+          const buf = await f.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          const fileBase64 = btoa(bin);
+          const parsed = await v2('import_parse_xlsx', { fileBase64, fileName: f.name });
+          parsedRows = parsed.rows || [];
+          const hdrs = parsed.headers || Object.keys(parsedRows[0] || {});
+          const tsvLines = [hdrs.join('\t'), ...parsedRows.map(r => hdrs.map(h => String(r[h] ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t'))];
+          pasteEl.value = tsvLines.join('\n');
+          toast(`Loaded ${parsedRows.length} row(s) from Excel sheet "${parsed.sheetName || 'Sheet1'}". Click Preview & Check Rows.`, 'success');
+        } catch (err) {
+          toast(err.message || 'Could not parse Excel (.xlsx) file.', 'error');
+        }
+        return;
+      }
       pasteEl.value = await f.text();
     });
 
@@ -1440,8 +1465,9 @@
       const res = await v2('activity_history', { limit: 40 });
       body.innerHTML = `
         <div class="v2-toolbar">
-          <button type="button" class="v2-pill-btn primary" id="v2-export-backup">Download Secure School Backup (JSON)</button>
+          <button type="button" class="v2-pill-btn primary" id="v2-export-backup">Download Complete School Backup (JSON)</button>
           <label class="v2-pill-btn accent" style="cursor:pointer">Verify Backup File<input type="file" id="v2-verify-backup" accept=".json,application/json" hidden></label>
+          <label class="v2-pill-btn" style="cursor:pointer;border-color:#f59e0b;color:#92400e">Restore Backup<input type="file" id="v2-restore-backup" accept=".json,application/json" hidden></label>
         </div>
         <div id="v2-backup-verify-out"></div>
         <div class="v2-table-wrap"><table class="v2-table"><thead><tr><th>When</th><th>User</th><th>Action</th><th>Entity</th></tr></thead><tbody>
@@ -1474,6 +1500,29 @@
             : `<div class="v2-hint" style="background:#fee2e2;border-color:#fca5a5;color:#991b1b"><strong>Backup Issues Found:</strong> ${esc((vr.issues || []).join(' | '))}</div>`;
         } catch (err) {
           out.innerHTML = `<div class="v2-hint" style="background:#fee2e2;border-color:#fca5a5;color:#991b1b">${esc(err.message || 'Invalid JSON backup file.')}</div>`;
+        }
+      });
+      body.querySelector('#v2-restore-backup')?.addEventListener('change', async e => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        const out = body.querySelector('#v2-backup-verify-out');
+        try {
+          const parsed = JSON.parse(await f.text());
+          const dry = await v2('restore_school_backup', { backup: parsed, dryRun: true });
+          const summary = Object.entries(dry.counts || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
+          if (!confirm(`Restore complete backup for ${dry.schoolName || 'this school'} (exported ${dry.exportedAt || ''})?\n\nDatasets: ${summary}\n\nExisting records with matching IDs will be updated.`)) {
+            e.target.value = '';
+            return;
+          }
+          out.innerHTML = '<div class="v2-hint">Restoring school backup… please wait.</div>';
+          const rr = await v2('restore_school_backup', { backup: parsed, confirmRestore: true });
+          const rSum = Object.entries(rr.restoredCounts || rr.counts || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
+          out.innerHTML = `<div class="v2-hint" style="background:#dcfce7;border-color:#86efac;color:#166534"><strong>Backup Restored ✓</strong><br>${esc(rSum)}</div>`;
+          toast('School backup restored successfully.', 'success');
+        } catch (err) {
+          out.innerHTML = `<div class="v2-hint" style="background:#fee2e2;border-color:#fca5a5;color:#991b1b">${esc(err.message || 'Backup restore failed.')}</div>`;
+        } finally {
+          e.target.value = '';
         }
       });
     } catch (e) { body.innerHTML = `<div class="v2-empty">${esc(e.message)}</div>`; }

@@ -8,9 +8,20 @@ const {
 } = require('../lib/security');
 const {
   notifyStudentsAndParents,
+  notifyStudentsAndParentsDetailed,
+  insertBatchDetailed,
   notifyRoles,
   safeText
 } = require('../lib/notifications');
+const {
+  canRoleViewCalendarRecord,
+  filterPublishedScores,
+  assessmentTitleOf,
+  assessmentMaxMarksOf,
+  scoreMarksOf
+} = require('../lib/visibility');
+const { parseXlsxBase64 } = require('../lib/xlsx');
+const { runSmartRemindersForSchool } = require('../lib/reminders');
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -75,6 +86,67 @@ async function teacherClassIds(db, user) {
     qRows(db.from('school_subjects').select('class_id').eq('school_id', user.school_id).eq('teacher_id', user.id).limit(1000), 'teacher subjects')
   ]);
   return [...new Set([...a, ...s].map(r => r.class_id))];
+}
+
+/**
+ * Returns the exact set of subject IDs (and class:subject pairs) assigned to a teacher.
+ * Used to strictly validate teacher-to-class-to-subject authorization on gradebook reads/writes.
+ */
+async function teacherAuthorizedSubjects(db, user, classId = null) {
+  if (user.role !== 'teacher') return { subjectIds: new Set(), classSubjectPairs: new Set() };
+  let q = db.from('school_subjects').select('id,class_id').eq('school_id', user.school_id).eq('teacher_id', user.id).limit(1000);
+  if (classId) q = q.eq('class_id', classId);
+  const rows = await qRows(q, 'teacher authorized subjects');
+  return {
+    subjectIds: new Set(rows.map(r => r.id)),
+    classSubjectPairs: new Set(rows.map(r => `${r.class_id}:${r.id}`))
+  };
+}
+
+function isMissingRpcError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return code === '42883' || code === 'PGRST202' || msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
+function canonicalBackupChecksum(payload) {
+  const hash = crypto.createHash('sha256');
+  const keys = Object.keys(payload).filter(k => k !== 'checksum' && k !== 'signature' && k !== 'ok').sort();
+  for (const k of keys) {
+    hash.update(k);
+    hash.update(':');
+    hash.update(JSON.stringify(payload[k]));
+    hash.update('\n');
+  }
+  return hash.digest('hex');
+}
+
+async function fetchAllSchoolRows(db, table, selectCols, schoolId, label, maxRows = 25000) {
+  const PAGE = 1000;
+  const all = [];
+  let from = 0;
+  while (from < maxRows) {
+    let q = db.from(table).select(selectCols).eq('school_id', schoolId);
+    if (typeof q.range === 'function') {
+      q = q.range(from, from + PAGE - 1);
+    } else {
+      q = q.limit(PAGE);
+    }
+    const { data, error } = await q;
+    if (error) {
+      // Optional tables (e.g. period_attendance / teacher_edit_permissions if not provisioned) return empty gracefully
+      const code = String(error.code || '');
+      if (code === '42P01' || code === 'PGRST205') return [];
+      console.error(`[ArixSchool v2] ${label}:`, error.code || error.message);
+      throw new Error(`${label} failed`);
+    }
+    const batch = data || [];
+    all.push(...batch);
+    if (batch.length < PAGE || typeof q.range !== 'function') break;
+    from += PAGE;
+  }
+  return all;
 }
 
 function classNameOf(c) {
@@ -237,15 +309,17 @@ async function todayDashboard(db, user) {
 
   if (user.role === 'teacher') {
     const classIds = await teacherClassIds(db, user);
-    const [classes, profiles, todayAtt, recentAtt, assessments, scores, modRows] = await Promise.all([
+    const [classes, profiles, todayAtt, recentAtt, rawAssessments, scores, modRows, teacherAuthSubj] = await Promise.all([
       classIds.length ? qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).in('id', classIds).order('name').limit(200), 'classes') : Promise.resolve([]),
       classIds.length ? qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).in('class_id', classIds).limit(1000), 'profiles') : Promise.resolve([]),
       classIds.length ? qRows(db.from('attendance').select('class_id,student_id,status').eq('school_id', user.school_id).in('class_id', classIds).eq('attendance_date', today).limit(1000), 'today att') : Promise.resolve([]),
       classIds.length ? qRows(db.from('attendance').select('student_id,status').eq('school_id', user.school_id).in('class_id', classIds).gte('attendance_date', past14Days).limit(3000), 'recent att') : Promise.resolve([]),
-      classIds.length ? qRows(db.from('assessments').select('id,title,class_id,max_marks,assessment_date').eq('school_id', user.school_id).in('class_id', classIds).order('assessment_date', { ascending: false }).limit(100), 'assessments') : Promise.resolve([]),
-      classIds.length ? qRows(db.from('assessment_scores').select('assessment_id,student_id,marks_obtained').eq('school_id', user.school_id).limit(3000), 'scores') : Promise.resolve([]),
-      qRows(db.from('school_module_records').select('id,module_key,title,data,status,class_id,student_id,created_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['timetable', 'homework', 'homework_submissions', 'substitutions', 'announcements', 'student_followups']).order('created_at', { ascending: false }).limit(300), 'teacher modules')
+      classIds.length ? qRows(db.from('assessments').select('*').eq('school_id', user.school_id).in('class_id', classIds).order('assessment_date', { ascending: false }).limit(100), 'assessments') : Promise.resolve([]),
+      classIds.length ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(3000), 'scores') : Promise.resolve([]),
+      qRows(db.from('school_module_records').select('id,module_key,title,data,status,class_id,student_id,created_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['timetable', 'homework', 'homework_submissions', 'substitutions', 'announcements', 'student_followups']).order('created_at', { ascending: false }).limit(300), 'teacher modules'),
+      teacherAuthorizedSubjects(db, user)
     ]);
+    const assessments = rawAssessments.filter(a => teacherAuthSubj.classSubjectPairs.has(`${a.class_id}:${a.subject_id}`));
 
     const classById = new Map(classes.map(c => [c.id, c]));
     const studentIds = [...new Set(profiles.map(p => p.user_id))];
@@ -273,7 +347,7 @@ async function todayDashboard(db, user) {
     const assessmentsAwaitingMarks = assessments
       .filter(a => (studentsByClass.get(a.class_id) || []).length > (scoresByAss.get(a.id) || 0))
       .slice(0, 10)
-      .map(a => ({ id: a.id, title: a.title, classId: a.class_id, className: classNameOf(classById.get(a.class_id)), entered: scoresByAss.get(a.id) || 0, total: (studentsByClass.get(a.class_id) || []).length }));
+      .map(a => ({ id: a.id, title: assessmentTitleOf(a), classId: a.class_id, className: classNameOf(classById.get(a.class_id)), entered: scoresByAss.get(a.id) || 0, total: (studentsByClass.get(a.class_id) || []).length }));
 
     const todaysTimetable = modRows
       .filter(r => r.module_key === 'timetable' && classIds.includes(r.class_id) && String(r.data?.day_of_week || '').toLowerCase() === dayName.toLowerCase())
@@ -329,14 +403,14 @@ async function todayDashboard(db, user) {
       qRows(db.from('school_users').select('id,full_name,login_id').eq('school_id', user.school_id).in('id', childIds).limit(50), 'child users'),
       qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).in('user_id', childIds).limit(50), 'child profiles'),
       qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).in('student_id', childIds).order('attendance_date', { ascending: false }).limit(1000), 'child att'),
-      qRows(db.from('assessment_scores').select('student_id,assessment_id,marks_obtained,created_at').eq('school_id', user.school_id).in('student_id', childIds).order('created_at', { ascending: false }).limit(200), 'child scores'),
+      qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('student_id', childIds).order('created_at', { ascending: false }).limit(200), 'child scores').then(filterPublishedScores),
       qRows(db.from('fee_invoices').select('id,student_id,invoice_no,fee_head,amount,discount_amount,due_date,status').eq('school_id', user.school_id).in('student_id', childIds).neq('status', 'paid').neq('status', 'cancelled').limit(200), 'child fees'),
       qRows(db.from('school_module_records').select('id,module_key,title,data,status,class_id,student_id,created_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['timetable', 'homework', 'homework_submissions', 'announcements', 'calendar', 'events', 'holidays']).order('created_at', { ascending: false }).limit(300), 'family modules')
     ]);
     const classIds = [...new Set(childProfiles.map(p => p.class_id).filter(Boolean))];
     const [classes, assessments] = await Promise.all([
       classIds.length ? qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).in('id', classIds).limit(50), 'child classes') : Promise.resolve([]),
-      classIds.length ? qRows(db.from('assessments').select('id,title,class_id,max_marks,assessment_date').eq('school_id', user.school_id).in('class_id', classIds).order('assessment_date', { ascending: false }).limit(100), 'child assessments') : Promise.resolve([])
+      classIds.length ? qRows(db.from('assessments').select('*').eq('school_id', user.school_id).in('class_id', classIds).order('assessment_date', { ascending: false }).limit(100), 'child assessments') : Promise.resolve([])
     ]);
     const classById = new Map(classes.map(c => [c.id, c]));
     const assById = new Map(assessments.map(a => [a.id, a]));
@@ -352,7 +426,7 @@ async function todayDashboard(db, user) {
 
       const myScores = scoreRows.filter(s => s.student_id === cu.id).slice(0, 5).map(s => {
         const a = assById.get(s.assessment_id);
-        return { title: a?.title || 'Assessment', marks: s.marks_obtained, maxMarks: a?.max_marks || null, date: a?.assessment_date || s.created_at };
+        return { title: assessmentTitleOf(a), marks: scoreMarksOf(s), maxMarks: assessmentMaxMarksOf(a) || null, date: a?.assessment_date || s.created_at };
       });
       const myTimetable = modRows
         .filter(r => r.module_key === 'timetable' && r.class_id === cid && String(r.data?.day_of_week || '').toLowerCase() === dayName.toLowerCase())
@@ -365,7 +439,7 @@ async function todayDashboard(db, user) {
       const upcomingExams = assessments
         .filter(a => a.class_id === cid && a.assessment_date >= today)
         .slice(0, 6)
-        .map(a => ({ id: a.id, title: a.title, date: a.assessment_date, maxMarks: a.max_marks }));
+        .map(a => ({ id: a.id, title: assessmentTitleOf(a), date: a.assessment_date, maxMarks: assessmentMaxMarksOf(a) }));
       const myFees = feeRows.filter(f => f.student_id === cu.id);
       const outstandingTotal = Math.round(myFees.reduce((sum, f) => sum + Math.max(0, Number(f.amount || 0) - Number(f.discount_amount || 0)), 0) * 100) / 100;
 
@@ -387,13 +461,13 @@ async function todayDashboard(db, user) {
       };
     });
 
-    const audiences = user.role === 'parent' ? ['whole_school', 'parents', 'students', 'school', 'parent', 'student'] : ['whole_school', 'students', 'school', 'student'];
+    const familyVisCtx = { familyClassIds: classIds, linkedStudentIds: childIds };
     const notices = modRows
-      .filter(r => r.module_key === 'announcements' && audiences.includes(String(r.data?.audience || 'whole_school')) && (!r.data?.expiry_date || r.data.expiry_date >= today))
+      .filter(r => r.module_key === 'announcements' && canRoleViewCalendarRecord(user, r, familyVisCtx) && (!r.data?.expiry_date || r.data.expiry_date >= today))
       .slice(0, 8)
       .map(r => ({ id: r.id, title: r.title, body: safeText(r.data?.body || '', 180), date: r.created_at }));
     const upcomingEvents = modRows
-      .filter(r => (r.module_key === 'calendar' && r.data?.event_date >= today) || (r.module_key === 'events' && r.data?.start_date >= today))
+      .filter(r => ((r.module_key === 'calendar' && r.data?.event_date >= today) || (r.module_key === 'events' && r.data?.start_date >= today)) && canRoleViewCalendarRecord(user, r, familyVisCtx))
       .slice(0, 8)
       .map(r => ({ id: r.id, title: r.title, date: r.data?.event_date || r.data?.start_date, type: r.data?.event_type || r.data?.category || 'event' }));
 
@@ -408,8 +482,8 @@ async function todayDashboard(db, user) {
       .order('created_at', { ascending: false }).limit(100),
     'staff today'
   );
-  const notices = modRows.filter(r => r.module_key === 'announcements' && (!r.data?.expiry_date || r.data.expiry_date >= today)).slice(0, 8).map(r => ({ id: r.id, title: r.title, body: safeText(r.data?.body || '', 160), date: r.created_at }));
-  const events = modRows.filter(r => r.module_key === 'calendar' && r.data?.event_date >= today).slice(0, 8).map(r => ({ id: r.id, title: r.title, date: r.data?.event_date, type: r.data?.event_type }));
+  const notices = modRows.filter(r => r.module_key === 'announcements' && canRoleViewCalendarRecord(user, r, {}) && (!r.data?.expiry_date || r.data.expiry_date >= today)).slice(0, 8).map(r => ({ id: r.id, title: r.title, body: safeText(r.data?.body || '', 160), date: r.created_at }));
+  const events = modRows.filter(r => r.module_key === 'calendar' && canRoleViewCalendarRecord(user, r, {}) && r.data?.event_date >= today).slice(0, 8).map(r => ({ id: r.id, title: r.title, date: r.data?.event_date, type: r.data?.event_type }));
   return { ok: true, role: user.role, date: today, dayName, notices, upcomingEvents: events };
 }
 
@@ -511,8 +585,17 @@ async function globalSearch(db, user, body) {
     const modQ = db.from('school_module_records').select('id,module_key,title,status,student_id,class_id,data').eq('school_id', user.school_id).neq('status', 'archived').ilike('title', pattern).limit(15);
     const rows = await qRows(modQ, 'search module records');
     for (const r of rows) {
+      if (['gradebook_drafts', 'certificate_sequences', 'notification_preferences'].includes(r.module_key)) continue;
       if (r.module_key === 'health_incidents' && user.role !== 'principal') continue;
       if (r.module_key === 'messages' && user.role !== 'principal' && r.data?.recipient_id !== user.id) continue;
+      if (['calendar', 'announcements', 'holidays', 'events'].includes(r.module_key)) {
+        let famClasses = [];
+        if ((user.role === 'student' || user.role === 'parent') && linkedIds && linkedIds.length) {
+          const pRows = await qRows(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).in('user_id', linkedIds).limit(50), 'search fam classes');
+          famClasses = [...new Set(pRows.map(p => p.class_id).filter(Boolean))];
+        }
+        if (!canRoleViewCalendarRecord(user, r, { familyClassIds: famClasses, teacherClassIds: allowedClassIds || [], linkedStudentIds: linkedIds || [] })) continue;
+      }
       if (user.role === 'student' || user.role === 'parent') {
         if (r.student_id && !linkedIds.includes(r.student_id)) continue;
         if (!['announcements', 'homework', 'calendar', 'holidays', 'resources', 'certificates', 'documents', 'report_cards', 'transport'].includes(r.module_key)) continue;
@@ -560,7 +643,7 @@ async function studentProfile360(db, user, body) {
     profile?.class_id ? qOne(db.from('school_classes').select('id,name,section').eq('id', profile.class_id).eq('school_id', user.school_id).maybeSingle(), 'student class') : Promise.resolve(null),
     canSeeContacts ? qRows(db.from('parent_student_links').select('parent_id').eq('school_id', user.school_id).eq('student_id', studentId).limit(10), 'parent links') : Promise.resolve([]),
     canSeeAcademics ? qRows(db.from('attendance').select('attendance_date,status,remarks').eq('school_id', user.school_id).eq('student_id', studentId).order('attendance_date', { ascending: false }).limit(90), 'student att') : Promise.resolve([]),
-    canSeeAcademics ? qRows(db.from('assessment_scores').select('assessment_id,marks_obtained,created_at').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(60), 'student scores') : Promise.resolve([]),
+    canSeeAcademics ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(60), 'student scores').then(rows => isFamily ? filterPublishedScores(rows) : rows) : Promise.resolve([]),
     canSeeAcademics ? qRows(db.from('student_remarks').select('id,remark_text,created_at').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(30), 'student remarks') : Promise.resolve([]),
     canSeeFees
       ? qRows(db.from('fee_invoices').select('id,invoice_no,fee_head,academic_year,amount,discount_amount,due_date,status').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(40), 'student fees')
@@ -578,7 +661,7 @@ async function studentProfile360(db, user, body) {
   const bookIds = [...new Set(loans.map(l => l.book_id))];
   const [parents, assessments, books, payments] = await Promise.all([
     parentIds.length ? qRows(db.from('school_users').select('id,full_name,login_id,email').eq('school_id', user.school_id).in('id', parentIds).limit(10), 'parent users') : Promise.resolve([]),
-    assessmentIds.length ? qRows(db.from('assessments').select('id,title,max_marks,assessment_date,subject_id').eq('school_id', user.school_id).in('id', assessmentIds).limit(100), 'assessments') : Promise.resolve([]),
+    assessmentIds.length ? qRows(db.from('assessments').select('*').eq('school_id', user.school_id).in('id', assessmentIds).limit(100), 'assessments') : Promise.resolve([]),
     bookIds.length ? qRows(db.from('library_books').select('id,title,author').eq('school_id', user.school_id).in('id', bookIds).limit(50), 'books') : Promise.resolve([]),
     fees.length ? qRows(db.from('fee_payments').select('id,invoice_id,amount,method,reference,status,recorded_at,confirmed_at').eq('school_id', user.school_id).in('invoice_id', fees.map(f => f.id)).limit(100), 'fee payments') : Promise.resolve([])
   ]);
@@ -625,10 +708,15 @@ async function studentProfile360(db, user, body) {
       percent: attRows.length ? Math.round((presentDays / attRows.length) * 100) : null,
       recent: attRows.slice(0, 30)
     },
-    results: scores.map(s => {
+    results: scores.filter(s => {
+      if (user.role !== 'teacher') return true;
       const a = assMap.get(s.assessment_id);
-      const maxM = Number(a?.max_marks || 0);
-      return { assessmentId: s.assessment_id, title: a?.title || 'Assessment', date: a?.assessment_date || s.created_at, marks: Number(s.marks_obtained), maxMarks: maxM, percent: maxM ? Math.round((Number(s.marks_obtained) / maxM) * 100) : null };
+      return Boolean(a);
+    }).map(s => {
+      const a = assMap.get(s.assessment_id);
+      const maxM = assessmentMaxMarksOf(a);
+      const marks = scoreMarksOf(s) ?? 0;
+      return { assessmentId: s.assessment_id, title: assessmentTitleOf(a), date: a?.assessment_date || s.created_at, marks, maxMarks: maxM, percent: maxM ? Math.round((marks / maxM) * 100) : null };
     }),
     remarks,
     homework: filterMod('homework'),
@@ -759,22 +847,24 @@ async function approvalDecide(db, user, body) {
 
   await audit(db, user, `approval_${decision}`, row.module_key, id, { newStatus, comment: Boolean(comment) });
 
-  // Notify requester
-  try {
-    if (row.created_by && row.created_by !== user.id) {
-      await db.from('user_notifications').insert({
-        school_id: user.school_id,
-        user_id: row.created_by,
-        title: `${decision === 'approve' ? 'Approved' : 'Rejected'}: ${safeText(row.title, 90)}`,
-        body: comment ? `${user.full_name} ${decision}d your request. Note: ${safeText(comment, 200)}` : `${user.full_name} ${decision}d your request.`,
-        status: row.module_key === 'leave' ? 'leave' : 'approval',
-        attendance_date: todayIso(),
-        is_read: false
-      });
+  // Notify requester via preference-enforcing dispatcher
+  let notifReport = null;
+  if (row.created_by && row.created_by !== user.id) {
+    notifReport = await insertBatchDetailed(db, [{
+      school_id: user.school_id,
+      user_id: row.created_by,
+      title: `${decision === 'approve' ? 'Approved' : 'Rejected'}: ${safeText(row.title, 90)}`,
+      body: comment ? `${user.full_name} ${decision}d your request. Note: ${safeText(comment, 200)}` : `${user.full_name} ${decision}d your request.`,
+      status: row.module_key === 'leave' ? 'leave' : 'approval',
+      attendance_date: todayIso(),
+      is_read: false
+    }]);
+    if (!notifReport.ok) {
+      await audit(db, user, 'notification_delivery_failed', row.module_key, id, { errors: notifReport.errors }).catch(() => {});
     }
-  } catch {}
+  }
 
-  return { ok: true, id, status: newStatus, version: updated.version };
+  return { ok: true, id, status: newStatus, version: updated.version, ...(notifReport ? { notifications: notifReport } : {}) };
 }
 
 // ============================================================
@@ -795,58 +885,176 @@ async function enrollApplicant(db, user, body) {
   ]);
   if (!adm) fail(404, 'Admission record not found.');
   if (!cls) fail(404, 'Selected class not found.');
-  if (adm.data?.status === 'enrolled') fail(409, 'This applicant has already been enrolled.');
+  if (adm.status === 'enrolled' || adm.data?.status === 'enrolled' || adm.data?.enrolled_student_id) {
+    fail(409, 'This applicant has already been enrolled.');
+  }
+  if (adm.status === 'enrolling') {
+    fail(409, 'Enrolment for this applicant is already in progress.');
+  }
+
+  // Prevent duplicate roll number in target class
+  if (rollNo) {
+    const dupRoll = await qRows(
+      db.from('student_profiles').select('user_id').eq('school_id', user.school_id).eq('class_id', classId).eq('roll_no', rollNo).limit(1),
+      'roll uniqueness check'
+    );
+    if (dupRoll.length) fail(409, `Roll number "${rollNo}" is already assigned in ${classNameOf(cls)}.`);
+  }
 
   const applicantName = textField(adm.data?.applicant_name || adm.title, 'Applicant name', 1, 120);
   const studentLoginId = randomId('ARX-STU-', 6);
   const studentPassword = randomPassword(18);
   const sh = await hashPassword(studentPassword);
 
-  const { data: stuUser, error: stuErr } = await db.from('school_users').insert({
-    school_id: user.school_id, role: 'student', login_id: studentLoginId,
-    full_name: applicantName, password_salt: sh.password_salt, password_hash: sh.password_hash, active: true
-  }).select('id,login_id,full_name').single();
-  if (stuErr) throw new Error('Student account creation failed');
-
-  const { error: profErr } = await db.from('student_profiles').insert({
-    school_id: user.school_id, user_id: stuUser.id, class_id: classId,
-    roll_no: rollNo || null, mobile: adm.data?.phone || null
-  });
-  if (profErr) {
-    await db.from('school_users').delete().eq('id', stuUser.id);
-    throw new Error('Student profile creation failed');
-  }
-
-  let parentCredentials = null;
-  if (createParent && adm.data?.parent_name) {
-    const parentLoginId = randomId('ARX-PAR-', 6);
-    const parentPassword = randomPassword(20);
-    const ph = await hashPassword(parentPassword);
-    const parentEmail = adm.data?.email ? String(adm.data.email).toLowerCase() : null;
-    const { data: parRes, error: parErr } = await db.rpc('create_school_account_with_links', {
-      p_school_id: user.school_id, p_created_by: user.id, p_role: 'parent',
-      p_login_id: parentLoginId, p_email: parentEmail, p_full_name: adm.data.parent_name,
-      p_password_salt: ph.password_salt, p_password_hash: ph.password_hash, p_student_ids: [stuUser.id]
-    });
-    if (!parErr && parRes?.ok) {
-      parentCredentials = { fullName: adm.data.parent_name, loginId: parentLoginId, password: parentPassword, email: parentEmail };
+  const willCreateParent = Boolean(createParent && adm.data?.parent_name);
+  let parentLoginId = null;
+  let parentPassword = null;
+  let ph = null;
+  const parentEmail = adm.data?.email ? String(adm.data.email).trim().toLowerCase() : null;
+  if (willCreateParent) {
+    parentLoginId = randomId('ARX-PAR-', 6);
+    parentPassword = randomPassword(20);
+    ph = await hashPassword(parentPassword);
+    if (parentEmail) {
+      const dupEmail = await qRows(
+        db.from('school_users').select('id').eq('school_id', user.school_id).eq('email', parentEmail).limit(1),
+        'parent email duplicate check'
+      );
+      if (dupEmail.length) fail(409, `Parent email "${parentEmail}" is already associated with an existing account.`);
     }
   }
 
-  // Mark admission enrolled & store linked student_id
-  const updatedData = { ...(adm.data || {}), status: 'enrolled', enrolled_student_id: stuUser.id };
-  await db.from('school_module_records').update({
-    data: updatedData, status: 'enrolled', student_id: stuUser.id, class_id: classId,
-    updated_by: user.id, updated_at: new Date().toISOString(), version: adm.version + 1
-  }).eq('id', admissionId).eq('school_id', user.school_id);
+  // 1. Prefer atomic transactional Postgres RPC when provisioned
+  if (typeof db.rpc === 'function') {
+    const { data: rpcRes, error: rpcErr } = await db.rpc('enroll_applicant_atomic', {
+      p_school_id: user.school_id,
+      p_actor_id: user.id,
+      p_admission_id: admissionId,
+      p_expected_version: adm.version,
+      p_class_id: classId,
+      p_roll_no: rollNo || null,
+      p_student_login_id: studentLoginId,
+      p_student_full_name: applicantName,
+      p_student_salt: sh.password_salt,
+      p_student_hash: sh.password_hash,
+      p_student_mobile: adm.data?.phone || null,
+      p_create_parent: willCreateParent,
+      p_parent_login_id: parentLoginId,
+      p_parent_full_name: willCreateParent ? adm.data.parent_name : null,
+      p_parent_email: willCreateParent ? parentEmail : null,
+      p_parent_salt: ph ? ph.password_salt : null,
+      p_parent_hash: ph ? ph.password_hash : null
+    });
+    if (!rpcErr && rpcRes?.ok) {
+      const parentCredentials = willCreateParent
+        ? { fullName: adm.data.parent_name, loginId: parentLoginId, password: parentPassword, email: parentEmail }
+        : null;
+      await audit(db, user, 'applicant_enrolled', 'student', rpcRes.student_id, { admissionId, classId, parentCreated: Boolean(parentCredentials), transactional: true });
+      return {
+        ok: true,
+        student: { id: rpcRes.student_id, fullName: applicantName, loginId: studentLoginId, password: studentPassword, className: classNameOf(cls), rollNo },
+        parent: parentCredentials
+      };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      if (rpcErr.code === '23505') fail(409, 'Duplicate student, roll number, or parent account detected. No records were created.');
+      throw new Error('Transactional applicant enrolment failed.');
+    }
+    if (rpcRes && rpcRes.ok === false) {
+      if (rpcRes.error === 'already_enrolled' || rpcRes.error === 'version_conflict') fail(409, 'This applicant has already been enrolled or was modified concurrently.');
+      if (rpcRes.error === 'duplicate_roll') fail(409, `Roll number "${rollNo}" is already used in this class.`);
+      fail(400, 'Applicant enrolment could not be completed safely.');
+    }
+  }
 
-  await audit(db, user, 'applicant_enrolled', 'student', stuUser.id, { admissionId, classId, parentCreated: Boolean(parentCredentials) });
+  // 2. Guarded compensating-transaction fallback (optimistic lock claim + full rollback on any error)
+  const { data: claimed, error: claimErr } = await db.from('school_module_records').update({
+    status: 'enrolling',
+    updated_by: user.id,
+    updated_at: new Date().toISOString(),
+    version: adm.version + 1
+  }).eq('id', admissionId).eq('school_id', user.school_id).eq('version', adm.version).neq('status', 'enrolled').select('id,version').maybeSingle();
+  if (claimErr) throw new Error('Could not lock admission record for enrolment.');
+  if (!claimed) fail(409, 'This applicant has already been enrolled or is currently being processed.');
 
-  return {
-    ok: true,
-    student: { id: stuUser.id, fullName: stuUser.full_name, loginId: studentLoginId, password: studentPassword, className: classNameOf(cls), rollNo },
-    parent: parentCredentials
-  };
+  let createdStudentId = null;
+  let createdParentId = null;
+
+  async function rollbackAll() {
+    try {
+      if (createdParentId && createdStudentId) {
+        await db.from('parent_student_links').delete().eq('school_id', user.school_id).eq('parent_id', createdParentId).eq('student_id', createdStudentId);
+      }
+      if (createdParentId) {
+        await db.from('school_users').delete().eq('school_id', user.school_id).eq('id', createdParentId);
+      }
+      if (createdStudentId) {
+        await db.from('student_profiles').delete().eq('school_id', user.school_id).eq('user_id', createdStudentId);
+        await db.from('school_users').delete().eq('school_id', user.school_id).eq('id', createdStudentId);
+      }
+      await db.from('school_module_records').update({
+        status: adm.status,
+        data: adm.data,
+        updated_by: user.id,
+        updated_at: new Date().toISOString(),
+        version: claimed.version + 1
+      }).eq('id', admissionId).eq('school_id', user.school_id);
+    } catch (rbErr) {
+      console.error('[ArixSchool v2] enrollApplicant rollback error:', rbErr?.message || rbErr);
+    }
+  }
+
+  try {
+    const { data: stuUser, error: stuErr } = await db.from('school_users').insert({
+      school_id: user.school_id, role: 'student', login_id: studentLoginId,
+      full_name: applicantName, password_salt: sh.password_salt, password_hash: sh.password_hash, active: true
+    }).select('id,login_id,full_name').single();
+    if (stuErr || !stuUser) throw new Error(stuErr?.code === '23505' ? 'Student login conflict.' : 'Student account creation failed.');
+    createdStudentId = stuUser.id;
+
+    const { error: profErr } = await db.from('student_profiles').insert({
+      school_id: user.school_id, user_id: createdStudentId, class_id: classId,
+      roll_no: rollNo || null, mobile: adm.data?.phone || null
+    });
+    if (profErr) throw new Error(profErr.code === '23505' ? 'Roll number already exists in this class.' : 'Student profile creation failed.');
+
+    let parentCredentials = null;
+    if (willCreateParent) {
+      const { data: parUser, error: parUserErr } = await db.from('school_users').insert({
+        school_id: user.school_id, role: 'parent', login_id: parentLoginId, email: parentEmail,
+        full_name: adm.data.parent_name, password_salt: ph.password_salt, password_hash: ph.password_hash, active: true
+      }).select('id').single();
+      if (parUserErr || !parUser) {
+        throw new Error(parUserErr?.code === '23505' ? 'Parent email or login ID already exists.' : 'Parent account creation failed.');
+      }
+      createdParentId = parUser.id;
+
+      const { error: linkErr } = await db.from('parent_student_links').insert({
+        school_id: user.school_id, parent_id: createdParentId, student_id: createdStudentId
+      });
+      if (linkErr) throw new Error('Parent-student link creation failed.');
+      parentCredentials = { fullName: adm.data.parent_name, loginId: parentLoginId, password: parentPassword, email: parentEmail };
+    }
+
+    const updatedData = { ...(adm.data || {}), status: 'enrolled', enrolled_student_id: createdStudentId };
+    const { data: finalized, error: updErr } = await db.from('school_module_records').update({
+      data: updatedData, status: 'enrolled', student_id: createdStudentId, class_id: classId,
+      updated_by: user.id, updated_at: new Date().toISOString(), version: claimed.version + 1
+    }).eq('id', admissionId).eq('school_id', user.school_id).eq('version', claimed.version).select('id').maybeSingle();
+    if (updErr || !finalized) throw new Error('Failed to finalize admission enrolment record.');
+
+    await audit(db, user, 'applicant_enrolled', 'student', createdStudentId, { admissionId, classId, parentCreated: Boolean(parentCredentials) });
+
+    return {
+      ok: true,
+      student: { id: createdStudentId, fullName: stuUser.full_name, loginId: studentLoginId, password: studentPassword, className: classNameOf(cls), rollNo },
+      parent: parentCredentials
+    };
+  } catch (err) {
+    await rollbackAll();
+    if (err.status) throw err;
+    fail(err.message?.includes('already exists') || err.message?.includes('conflict') ? 409 : 500, err.message || 'Applicant enrolment failed. All changes were rolled back.');
+  }
 }
 
 // ============================================================
@@ -932,6 +1140,7 @@ async function rolloverExecute(db, user, body) {
   const fromClassId = textField(body.fromClassId, 'Source class', 36, 36);
   const mode = textField(body.mode || 'promote', 'Rollover mode', 5, 20); // promote | graduate
   if (!validUuid(fromClassId)) fail(400, 'Invalid source class.');
+  if (!['promote', 'graduate'].includes(mode)) fail(400, 'Unsupported rollover mode.');
   const studentIds = Array.isArray(body.studentIds) ? [...new Set(body.studentIds)].filter(validUuid) : [];
   if (!studentIds.length || studentIds.length > 300) fail(400, 'Select between 1 and 300 students.');
 
@@ -941,45 +1150,132 @@ async function rolloverExecute(db, user, body) {
     if (!validUuid(toClassId) || toClassId === fromClassId) fail(400, 'Choose a different target class for promotion.');
     const targetCls = await qOne(db.from('school_classes').select('id,name,section').eq('id', toClassId).eq('school_id', user.school_id).maybeSingle(), 'target class');
     if (!targetCls) fail(404, 'Target class not found.');
-    const { error } = await db.from('student_profiles').update({ class_id: toClassId }).eq('school_id', user.school_id).eq('class_id', fromClassId).in('user_id', studentIds);
-    if (error) throw new Error('Student promotion failed');
-  } else if (mode === 'graduate') {
-    const gradYear = textField(body.graduationYear || String(new Date().getFullYear()), 'Graduation year', 4, 4);
-    const users = await qRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).in('id', studentIds).limit(300), 'graduating users');
-    const alumniRows = users.map(u => ({
-      school_id: user.school_id, module_key: 'alumni', title: u.full_name,
-      data: { full_name: u.full_name, student_id: u.id, graduation_year: gradYear, consent_to_contact: false },
-      status: 'active', student_id: u.id, created_by: user.id, updated_by: user.id
-    }));
-    if (alumniRows.length) await db.from('school_module_records').insert(alumniRows);
-    await db.from('school_users').update({ active: false }).eq('school_id', user.school_id).eq('role', 'student').in('id', studentIds);
-  } else {
-    fail(400, 'Unsupported rollover mode.');
   }
 
-  let newYearCreated = null;
-  if (body.nextAcademicYear) {
-    const yr = textField(body.nextAcademicYear, 'Next academic year', 2, 30);
-    await db.from('school_module_records').insert({
-      school_id: user.school_id, module_key: 'academic_years', title: yr,
-      data: { year_name: yr, status: 'planning' }, status: 'active', created_by: user.id, updated_by: user.id
+  // Verify every selected student is active and currently belongs to fromClassId
+  const [validProfiles, activeUsers] = await Promise.all([
+    qRows(db.from('student_profiles').select('user_id').eq('school_id', user.school_id).eq('class_id', fromClassId).in('user_id', studentIds).limit(300), 'rollover valid profiles'),
+    qRows(db.from('school_users').select('id,full_name').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).in('id', studentIds).limit(300), 'rollover active users')
+  ]);
+  const activeSet = new Set(activeUsers.map(u => u.id));
+  const validSet = new Set(validProfiles.map(p => p.user_id).filter(id => activeSet.has(id)));
+  if (validSet.size !== studentIds.length) {
+    fail(409, 'One or more selected students are no longer active in the source class. Refresh the rollover preview.');
+  }
+
+  const gradYear = mode === 'graduate' ? textField(body.graduationYear || String(new Date().getFullYear()), 'Graduation year', 4, 4) : null;
+  const nextAcademicYear = body.nextAcademicYear ? textField(body.nextAcademicYear, 'Next academic year', 2, 30) : null;
+  const copyTimetable = Boolean(body.copyTimetable && toClassId);
+
+  // 1. Prefer atomic transactional Postgres RPC when provisioned
+  if (typeof db.rpc === 'function') {
+    const { data: rpcRes, error: rpcErr } = await db.rpc('rollover_execute_atomic', {
+      p_school_id: user.school_id,
+      p_actor_id: user.id,
+      p_from_class_id: fromClassId,
+      p_to_class_id: toClassId,
+      p_mode: mode,
+      p_student_ids: studentIds,
+      p_graduation_year: gradYear,
+      p_next_academic_year: nextAcademicYear,
+      p_copy_timetable: copyTimetable
     });
-    newYearCreated = yr;
-  }
-
-  if (body.copyTimetable && toClassId) {
-    const tt = await qRows(db.from('school_module_records').select('title,data').eq('school_id', user.school_id).eq('module_key', 'timetable').eq('class_id', fromClassId).neq('status', 'archived').limit(100), 'copy timetable');
-    if (tt.length) {
-      await db.from('school_module_records').insert(tt.map(r => ({
-        school_id: user.school_id, module_key: 'timetable', title: r.title,
-        data: { ...(r.data || {}), class_id: toClassId, academic_year: newYearCreated || r.data?.academic_year || '' },
-        status: 'draft', class_id: toClassId, created_by: user.id, updated_by: user.id
-      })));
+    if (!rpcErr && rpcRes?.ok) {
+      await audit(db, user, 'academic_year_rollover', 'class', fromClassId, { mode, toClassId, count: studentIds.length, newYearCreated: nextAcademicYear, transactional: true });
+      return { ok: true, count: studentIds.length, mode, newYearCreated: nextAcademicYear };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      throw new Error('Transactional academic year rollover failed. No changes were committed.');
+    }
+    if (rpcRes && rpcRes.ok === false) {
+      fail(409, rpcRes.message || 'Academic year rollover could not be completed safely.');
     }
   }
 
-  await audit(db, user, 'academic_year_rollover', 'class', fromClassId, { mode, toClassId, count: studentIds.length, newYearCreated });
-  return { ok: true, count: studentIds.length, mode, newYearCreated };
+  // 2. Compensating-transaction fallback with strict error checks on EVERY operation
+  let promoted = false;
+  let deactivated = false;
+  const createdModuleRecordIds = [];
+
+  async function rollbackRollover() {
+    try {
+      if (createdModuleRecordIds.length) {
+        await db.from('school_module_records').delete().eq('school_id', user.school_id).in('id', createdModuleRecordIds);
+      }
+      if (deactivated) {
+        await db.from('school_users').update({ active: true }).eq('school_id', user.school_id).eq('role', 'student').in('id', studentIds);
+      }
+      if (promoted && toClassId) {
+        await db.from('student_profiles').update({ class_id: fromClassId }).eq('school_id', user.school_id).eq('class_id', toClassId).in('user_id', studentIds);
+      }
+    } catch (rbErr) {
+      console.error('[ArixSchool v2] rolloverExecute rollback error:', rbErr?.message || rbErr);
+    }
+  }
+
+  try {
+    if (mode === 'promote') {
+      const { error } = await db.from('student_profiles').update({ class_id: toClassId }).eq('school_id', user.school_id).eq('class_id', fromClassId).in('user_id', studentIds);
+      if (error) throw new Error('Student promotion failed.');
+      promoted = true;
+    } else {
+      const existingAlumni = await qRows(
+        db.from('school_module_records').select('student_id').eq('school_id', user.school_id).eq('module_key', 'alumni').in('student_id', studentIds).limit(300),
+        'existing alumni check'
+      );
+      const alreadyAlumni = new Set(existingAlumni.map(a => a.student_id));
+      const alumniRows = activeUsers.filter(u => !alreadyAlumni.has(u.id)).map(u => ({
+        school_id: user.school_id, module_key: 'alumni', title: u.full_name,
+        data: { full_name: u.full_name, student_id: u.id, graduation_year: gradYear, consent_to_contact: false },
+        status: 'active', student_id: u.id, created_by: user.id, updated_by: user.id
+      }));
+      if (alumniRows.length) {
+        const { data: insAlumni, error: alumErr } = await db.from('school_module_records').insert(alumniRows).select('id');
+        if (alumErr) throw new Error('Alumni record creation failed.');
+        for (const r of (insAlumni || [])) if (r?.id) createdModuleRecordIds.push(r.id);
+      }
+      const { error: deactErr } = await db.from('school_users').update({ active: false }).eq('school_id', user.school_id).eq('role', 'student').in('id', studentIds);
+      if (deactErr) throw new Error('Student account deactivation failed.');
+      deactivated = true;
+    }
+
+    let newYearCreated = null;
+    if (nextAcademicYear) {
+      const existingYr = await qRows(
+        db.from('school_module_records').select('id').eq('school_id', user.school_id).eq('module_key', 'academic_years').eq('title', nextAcademicYear).neq('status', 'archived').limit(1),
+        'existing academic year check'
+      );
+      if (!existingYr.length) {
+        const { data: insYr, error: yrErr } = await db.from('school_module_records').insert({
+          school_id: user.school_id, module_key: 'academic_years', title: nextAcademicYear,
+          data: { year_name: nextAcademicYear, status: 'planning' }, status: 'active', created_by: user.id, updated_by: user.id
+        }).select('id').single();
+        if (yrErr) throw new Error('Next academic year creation failed.');
+        if (insYr?.id) createdModuleRecordIds.push(insYr.id);
+      }
+      newYearCreated = nextAcademicYear;
+    }
+
+    if (copyTimetable) {
+      const tt = await qRows(db.from('school_module_records').select('title,data').eq('school_id', user.school_id).eq('module_key', 'timetable').eq('class_id', fromClassId).neq('status', 'archived').limit(100), 'copy timetable');
+      if (tt.length) {
+        const { data: insTt, error: ttErr } = await db.from('school_module_records').insert(tt.map(r => ({
+          school_id: user.school_id, module_key: 'timetable', title: r.title,
+          data: { ...(r.data || {}), class_id: toClassId, academic_year: newYearCreated || r.data?.academic_year || '' },
+          status: 'draft', class_id: toClassId, created_by: user.id, updated_by: user.id
+        }))).select('id');
+        if (ttErr) throw new Error('Timetable copy failed.');
+        for (const r of (insTt || [])) if (r?.id) createdModuleRecordIds.push(r.id);
+      }
+    }
+
+    await audit(db, user, 'academic_year_rollover', 'class', fromClassId, { mode, toClassId, count: studentIds.length, newYearCreated });
+    return { ok: true, count: studentIds.length, mode, newYearCreated };
+  } catch (err) {
+    await rollbackRollover();
+    if (err.status) throw err;
+    throw new Error(err.message || 'Academic year rollover failed. All changes were rolled back.');
+  }
 }
 
 // ============================================================
@@ -989,25 +1285,59 @@ async function gradebookLoad(db, user, body) {
   requireUser(user, ['principal', 'teacher']);
   const classId = textField(body.classId, 'Class ID', 36, 36);
   if (!validUuid(classId)) fail(400, 'Choose a valid class.');
+  let authorizedSubjectIds = null;
   if (user.role === 'teacher') {
-    const allowed = await teacherClassIds(db, user);
+    const [allowed, authSubj] = await Promise.all([
+      teacherClassIds(db, user),
+      teacherAuthorizedSubjects(db, user, classId)
+    ]);
     if (!allowed.includes(classId)) fail(403, 'You are not assigned to this class.');
+    authorizedSubjectIds = authSubj.subjectIds;
   }
-  const [profiles, assessments, subjects] = await Promise.all([
+  const [profiles, allAssessments, subjects] = await Promise.all([
     qRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', classId).limit(250), 'gb profiles'),
-    qRows(db.from('assessments').select('id,title,subject_id,max_marks,assessment_date,assessment_type').eq('school_id', user.school_id).eq('class_id', classId).order('assessment_date', { ascending: true }).limit(60), 'gb assessments'),
-    qRows(db.from('school_subjects').select('id,name').eq('school_id', user.school_id).eq('class_id', classId).limit(100), 'gb subjects')
+    qRows(db.from('assessments').select('*').eq('school_id', user.school_id).eq('class_id', classId).order('assessment_date', { ascending: true }).limit(60), 'gb assessments'),
+    qRows(db.from('school_subjects').select('id,name,teacher_id').eq('school_id', user.school_id).eq('class_id', classId).limit(100), 'gb subjects')
   ]);
+  // Strictly scope assessments to subjects the teacher is authorised to teach in this class
+  const assessments = authorizedSubjectIds
+    ? allAssessments.filter(a => a.subject_id && authorizedSubjectIds.has(a.subject_id))
+    : allAssessments;
+
   const sids = profiles.map(p => p.user_id);
   const aids = assessments.map(a => a.id);
-  const [users, scores] = await Promise.all([
+  const [users, scores, draftRows] = await Promise.all([
     sids.length ? qRows(db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).in('id', sids).eq('active', true).limit(250), 'gb students') : Promise.resolve([]),
-    aids.length ? qRows(db.from('assessment_scores').select('assessment_id,student_id,marks_obtained').eq('school_id', user.school_id).in('assessment_id', aids).limit(6000), 'gb scores') : Promise.resolve([])
+    aids.length ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('assessment_id', aids).limit(6000), 'gb scores') : Promise.resolve([]),
+    aids.length ? qRows(db.from('school_module_records').select('id,student_id,class_id,data,status').eq('school_id', user.school_id).eq('module_key', 'gradebook_drafts').eq('class_id', classId).eq('status', 'draft').limit(6000), 'gb drafts') : Promise.resolve([])
   ]);
   const uMap = new Map(users.map(u => [u.id, u]));
   const subMap = new Map(subjects.map(s => [s.id, s.name]));
+  const allowedAssSet = new Set(aids);
+
+  const publishedScores = {};
+  const draftScores = {};
   const scoreMap = {};
-  for (const sc of scores) scoreMap[`${sc.student_id}:${sc.assessment_id}`] = Number(sc.marks_obtained);
+  for (const sc of scores) {
+    const val = scoreMarksOf(sc);
+    if (val === null) continue;
+    const key = `${sc.student_id}:${sc.assessment_id}`;
+    if (sc.is_published === false || String(sc.status || '').toLowerCase() === 'draft') {
+      draftScores[key] = val;
+    } else {
+      publishedScores[key] = val;
+    }
+    scoreMap[key] = val;
+  }
+  for (const dr of draftRows) {
+    const aid = dr.data?.assessment_id;
+    const sid = dr.student_id || dr.data?.student_id;
+    const val = Number(dr.data?.marks_obtained);
+    if (!aid || !sid || !allowedAssSet.has(aid) || !Number.isFinite(val)) continue;
+    const key = `${sid}:${aid}`;
+    draftScores[key] = val;
+    scoreMap[key] = val;
+  }
 
   const studentRows = profiles
     .map(p => {
@@ -1021,8 +1351,16 @@ async function gradebookLoad(db, user, body) {
   return {
     ok: true,
     students: studentRows,
-    assessments: assessments.map(a => ({ ...a, subjectName: subMap.get(a.subject_id) || '' })),
-    scores: scoreMap
+    assessments: assessments.map(a => ({
+      ...a,
+      title: assessmentTitleOf(a),
+      max_marks: assessmentMaxMarksOf(a),
+      subjectName: subMap.get(a.subject_id) || ''
+    })),
+    scores: scoreMap,
+    publishedScores,
+    draftScores,
+    draftCount: Object.keys(draftScores).length
   };
 }
 
@@ -1030,76 +1368,202 @@ async function gradebookSave(db, user, body) {
   requireUser(user, ['principal', 'teacher']);
   const classId = textField(body.classId, 'Class ID', 36, 36);
   if (!validUuid(classId)) fail(400, 'Choose a valid class.');
+  const finalize = Boolean(body.finalize);
+
+  let authorizedSubjectIds = null;
   if (user.role === 'teacher') {
-    const allowed = await teacherClassIds(db, user);
+    const [allowed, authSubj] = await Promise.all([
+      teacherClassIds(db, user),
+      teacherAuthorizedSubjects(db, user, classId)
+    ]);
     if (!allowed.includes(classId)) fail(403, 'You are not assigned to this class.');
+    authorizedSubjectIds = authSubj.subjectIds;
   }
-  const entries = Array.isArray(body.entries) ? body.entries : [];
-  if (!entries.length || entries.length > 1500) fail(400, 'Submit between 1 and 1500 mark entries.');
 
   const [profiles, assessments] = await Promise.all([
     qRows(db.from('student_profiles').select('user_id').eq('school_id', user.school_id).eq('class_id', classId).limit(300), 'gb valid students'),
-    qRows(db.from('assessments').select('id,max_marks').eq('school_id', user.school_id).eq('class_id', classId).limit(100), 'gb valid assessments')
+    qRows(db.from('assessments').select('*').eq('school_id', user.school_id).eq('class_id', classId).limit(100), 'gb valid assessments')
   ]);
   const validStudents = new Set(profiles.map(p => p.user_id));
-  const maxByAss = new Map(assessments.map(a => [a.id, Number(a.max_marks)]));
+  const assById = new Map(assessments.map(a => [a.id, a]));
 
-  const upsertRows = [];
+  // Load existing drafts for this class so Save Draft updates cleanly and Finalise publishes drafts too
+  const existingDraftRows = await qRows(
+    db.from('school_module_records').select('id,student_id,data,version')
+      .eq('school_id', user.school_id).eq('module_key', 'gradebook_drafts').eq('class_id', classId).eq('status', 'draft').limit(6000),
+    'gb existing drafts'
+  );
+  const existingDraftByKey = new Map();
+  for (const dr of existingDraftRows) {
+    const aid = dr.data?.assessment_id;
+    const sid = dr.student_id || dr.data?.student_id;
+    if (aid && sid) existingDraftByKey.set(`${sid}:${aid}`, dr);
+  }
+
+  let entries = Array.isArray(body.entries) ? body.entries : [];
+  // When finalizing with no new dirty entries, allow publishing all existing authorised drafts in this class
+  if (finalize && !entries.length && existingDraftRows.length) {
+    entries = existingDraftRows
+      .filter(dr => {
+        const a = assById.get(dr.data?.assessment_id);
+        if (!a) return false;
+        if (authorizedSubjectIds && (!a.subject_id || !authorizedSubjectIds.has(a.subject_id))) return false;
+        return validStudents.has(dr.student_id || dr.data?.student_id);
+      })
+      .map(dr => ({
+        studentId: dr.student_id || dr.data?.student_id,
+        assessmentId: dr.data?.assessment_id,
+        marks: Number(dr.data?.marks_obtained)
+      }));
+  }
+
+  if (!entries.length || entries.length > 1500) fail(400, 'Submit between 1 and 1500 mark entries.');
+
+  const validatedEntries = [];
+  const seenKeys = new Set();
   for (const e of entries) {
-    if (!validStudents.has(e.studentId) || !maxByAss.has(e.assessmentId)) {
+    const sid = e?.studentId;
+    const aid = e?.assessmentId;
+    if (!validStudents.has(sid) || !assById.has(aid)) {
       fail(400, 'One or more mark entries reference a student or assessment outside this class.');
     }
+    const ass = assById.get(aid);
+    // CRITICAL: Validate teacher-to-class-to-subject assignment for EVERY assessment!
+    if (authorizedSubjectIds && (!ass.subject_id || !authorizedSubjectIds.has(ass.subject_id))) {
+      fail(403, `You are not authorised to modify marks for "${assessmentTitleOf(ass)}" (subject not assigned to you).`);
+    }
     const m = Number(e.marks);
-    const maxM = maxByAss.get(e.assessmentId);
+    const maxM = assessmentMaxMarksOf(ass);
     if (!Number.isFinite(m) || m < 0 || m > maxM) {
       fail(400, `Marks must be between 0 and ${maxM}.`);
     }
-    upsertRows.push({
-      school_id: user.school_id,
-      assessment_id: e.assessmentId,
-      student_id: e.studentId,
-      marks_obtained: Math.round(m * 100) / 100,
-      entered_by: user.id
+    const key = `${sid}:${aid}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    validatedEntries.push({
+      studentId: sid,
+      assessmentId: aid,
+      marks: Math.round(m * 100) / 100
     });
   }
 
-  const assIds = [...new Set(upsertRows.map(r => r.assessment_id))];
-  const existingScores = await qRows(
-    db.from('assessment_scores').select('assessment_id,student_id,marks_obtained').eq('school_id', user.school_id).in('assessment_id', assIds).limit(2000),
-    'gb prior scores'
-  ).catch(() => []);
-  const priorMap = new Map(existingScores.map(s => [`${s.student_id}:${s.assessment_id}`, Number(s.marks_obtained)]));
-  const scoreCorrections = [];
-  for (const r of upsertRows) {
-    const k = `${r.student_id}:${r.assessment_id}`;
-    if (priorMap.has(k) && priorMap.get(k) !== r.marks_obtained) {
-      scoreCorrections.push({ studentId: r.student_id, assessmentId: r.assessment_id, from: priorMap.get(k), to: r.marks_obtained });
+  // DRAFT MODE: Store strictly in separate unpublished draft storage (`gradebook_drafts`).
+  // NEVER write unpublished drafts into `assessment_scores`!
+  if (!finalize) {
+    const nowIso = new Date().toISOString();
+    const toInsert = [];
+    for (const item of validatedEntries) {
+      const key = `${item.studentId}:${item.assessmentId}`;
+      const existing = existingDraftByKey.get(key);
+      const draftData = {
+        class_id: classId,
+        assessment_id: item.assessmentId,
+        student_id: item.studentId,
+        marks_obtained: item.marks,
+        entered_by: user.id,
+        updated_at: nowIso
+      };
+      if (existing) {
+        const { error: uErr } = await db.from('school_module_records').update({
+          data: draftData,
+          updated_by: user.id,
+          updated_at: nowIso,
+          version: (existing.version || 1) + 1
+        }).eq('id', existing.id).eq('school_id', user.school_id);
+        if (uErr) throw new Error('Gradebook draft update failed.');
+      } else {
+        toInsert.push({
+          school_id: user.school_id,
+          module_key: 'gradebook_drafts',
+          title: `Draft:${item.assessmentId}:${item.studentId}`,
+          data: draftData,
+          status: 'draft',
+          student_id: item.studentId,
+          class_id: classId,
+          created_by: user.id,
+          updated_by: user.id
+        });
+      }
     }
+    if (toInsert.length) {
+      const { error: insErr } = await db.from('school_module_records').insert(toInsert);
+      if (insErr) throw new Error('Gradebook draft save failed.');
+    }
+    await audit(db, user, 'gradebook_draft_saved', 'class', classId, { count: validatedEntries.length, final: false });
+    return { ok: true, saved: validatedEntries.length, mode: 'draft', published: false };
   }
 
-  const { error } = await db.from('assessment_scores').upsert(upsertRows, { onConflict: 'assessment_id,student_id' });
-  if (error) throw new Error('Gradebook save failed');
+  // FINALISE / PUBLISH MODE: Write published marks to `assessment_scores` and clear matching drafts
+  const assIds = [...new Set(validatedEntries.map(r => r.assessmentId))];
+  const existingScores = await qRows(
+    db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('assessment_id', assIds).limit(2000),
+    'gb prior scores'
+  ).catch(() => []);
+  const priorMap = new Map(existingScores.map(s => [`${s.student_id}:${s.assessment_id}`, scoreMarksOf(s)]));
+  const scoreCorrections = [];
+  const publishedAt = new Date().toISOString();
+  const upsertRows = validatedEntries.map(r => {
+    const k = `${r.studentId}:${r.assessmentId}`;
+    if (priorMap.has(k) && priorMap.get(k) !== r.marks) {
+      scoreCorrections.push({ studentId: r.studentId, assessmentId: r.assessmentId, from: priorMap.get(k), to: r.marks });
+    }
+    return {
+      school_id: user.school_id,
+      class_id: classId,
+      assessment_id: r.assessmentId,
+      student_id: r.studentId,
+      obtained_marks: r.marks,
+      recorded_by: user.id,
+      is_published: true,
+      published_at: publishedAt
+    };
+  });
+
+  let { error: pubErr } = await db.from('assessment_scores').upsert(upsertRows, { onConflict: 'assessment_id,student_id' });
+  // Graceful compatibility if DB migration hasn't added is_published/published_at yet
+  if (pubErr && (String(pubErr.code || '') === '42703' || String(pubErr.message || '').toLowerCase().includes('column'))) {
+    const compatRows = upsertRows.map(({ is_published, published_at, ...rest }) => rest);
+    const retry = await db.from('assessment_scores').upsert(compatRows, { onConflict: 'assessment_id,student_id' });
+    pubErr = retry.error;
+  }
+  if (pubErr) throw new Error('Gradebook publish failed.');
+
+  // Clear published drafts
+  const draftIdsToClear = validatedEntries
+    .map(r => existingDraftByKey.get(`${r.studentId}:${r.assessmentId}`)?.id)
+    .filter(Boolean);
+  if (draftIdsToClear.length) {
+    await db.from('school_module_records').delete().eq('school_id', user.school_id).eq('module_key', 'gradebook_drafts').in('id', draftIdsToClear);
+  }
+
   await audit(db, user, 'gradebook_saved', 'class', classId, {
     count: upsertRows.length,
-    final: Boolean(body.finalize),
+    final: true,
     correctionsCount: scoreCorrections.length,
     correctionsSample: scoreCorrections.slice(0, 15)
   });
 
-  if (body.finalize) {
-    const affectedStudents = [...new Set(upsertRows.map(r => r.student_id))];
-    try {
-      await notifyStudentsAndParents(db, {
-        schoolId: user.school_id,
-        studentIds: affectedStudents,
-        category: 'marks',
-        buildForStudent: () => ({ title: 'Assessment Marks Published', body: 'New assessment marks have been published to your gradebook.' }),
-        buildForParent: ({ studentName }) => ({ title: `Marks Published: ${studentName}`, body: `New assessment marks for ${studentName} are now available.` })
-      });
-    } catch {}
+  const affectedStudents = [...new Set(upsertRows.map(r => r.student_id))];
+  const notifReport = await notifyStudentsAndParentsDetailed(db, {
+    schoolId: user.school_id,
+    studentIds: affectedStudents,
+    category: 'marks',
+    buildForStudent: () => ({ title: 'Assessment Marks Published', body: 'New assessment marks have been published to your gradebook.' }),
+    buildForParent: ({ studentName }) => ({ title: `Marks Published: ${studentName}`, body: `New assessment marks for ${studentName} are now available.` })
+  });
+  if (!notifReport.ok) {
+    notifReport.warning = `Marks were published, but ${notifReport.failed} notification(s) failed to deliver.`;
+    await audit(db, user, 'notification_delivery_failed', 'gradebook', classId, { failed: notifReport.failed, errors: notifReport.errors.slice(0, 5) }).catch(() => {});
   }
 
-  return { ok: true, saved: upsertRows.length };
+  return {
+    ok: true,
+    saved: upsertRows.length,
+    mode: 'published',
+    published: true,
+    notifications: notifReport,
+    warning: notifReport.warning || undefined
+  };
 }
 
 // ============================================================
@@ -1203,20 +1667,31 @@ async function attendance2Save(db, user, body) {
 
   await audit(db, user, 'attendance_2_saved', 'class', classId, { date, periodLabel, count: rows.length, corrections: changes.length });
 
-  // Notify parents of absent/late students
+  // Notify students & parents of absent/late students — never silently swallow failures
   const alertIds = rows.filter(r => r.status === 'absent' || r.status === 'late').map(r => r.studentId);
+  let notifReport = { ok: true, attempted: 0, delivered: 0, failed: 0, skippedByPreference: 0, errors: [] };
   if (alertIds.length) {
     const statusMap = new Map(rows.map(r => [r.studentId, r.status]));
-    try {
-      await notifyStudentsAndParents(db, {
-        schoolId: user.school_id, studentIds: alertIds, category: 'attendance', eventDate: date,
-        buildForStudent: ({ studentId }) => ({ title: `Attendance (${date}): ${(statusMap.get(studentId) || '').toUpperCase()}`, body: `You were marked ${statusMap.get(studentId)} on ${date}${periodLabel ? ' (' + periodLabel + ')' : ''}.` }),
-        buildForParent: ({ studentId, studentName, classLabel }) => ({ title: `Attendance Alert: ${studentName}`, body: `${studentName} (${classLabel}) was marked ${statusMap.get(studentId)} on ${date}${periodLabel ? ' (' + periodLabel + ')' : ''}.` })
-      });
-    } catch {}
+    notifReport = await notifyStudentsAndParentsDetailed(db, {
+      schoolId: user.school_id, studentIds: alertIds, category: 'attendance', eventDate: date,
+      buildForStudent: ({ studentId }) => ({ title: `Attendance (${date}): ${(statusMap.get(studentId) || '').toUpperCase()}`, body: `You were marked ${statusMap.get(studentId)} on ${date}${periodLabel ? ' (' + periodLabel + ')' : ''}.` }),
+      buildForParent: ({ studentId, studentName, classLabel }) => ({ title: `Attendance Alert: ${studentName}`, body: `${studentName} (${classLabel}) was marked ${statusMap.get(studentId)} on ${date}${periodLabel ? ' (' + periodLabel + ')' : ''}.` })
+    });
+    if (!notifReport.ok) {
+      notifReport.warning = `Attendance was saved, but ${notifReport.failed} alert notification(s) failed to deliver.`;
+      await audit(db, user, 'notification_delivery_failed', 'attendance', classId, {
+        date, periodLabel, failed: notifReport.failed, attempted: notifReport.attempted, errors: notifReport.errors.slice(0, 5)
+      }).catch(() => {});
+    }
   }
 
-  return { ok: true, saved: rows.length, correctionsLogged: changes.length };
+  return {
+    ok: true,
+    saved: rows.length,
+    correctionsLogged: changes.length,
+    notifications: notifReport,
+    warning: notifReport.warning || undefined
+  };
 }
 
 async function attendance2MonthlyReport(db, user, body) {
@@ -1348,7 +1823,11 @@ async function importValidateAndCommit(db, user, body, commit = false) {
   requireUser(user, ['principal', 'teacher', 'accountant', 'librarian']);
   if (commit) await rateLimit(`import:commit:${user.id}`, 15, 3600);
   const importType = textField(body.importType, 'Import type', 3, 40);
-  const rows = Array.isArray(body.rows) ? body.rows : [];
+  let rows = Array.isArray(body.rows) ? body.rows : [];
+  if (!rows.length && body.xlsxBase64) {
+    const parsedXlsx = parseXlsxBase64(body.xlsxBase64, 251);
+    rows = parsedXlsx.rows;
+  }
   if (!rows.length || rows.length > 250) fail(400, 'Provide between 1 and 250 rows to import.');
 
   const errors = [];
@@ -1376,18 +1855,61 @@ async function importValidateAndCommit(db, user, body, commit = false) {
     });
     if (!commit) return { ok: true, total: rows.length, validCount: validRows.length, errorCount: errors.length, errors, preview: validRows.slice(0, 20) };
     if (errors.length) fail(400, `Fix ${errors.length} invalid or duplicate row(s) before committing.`);
+    const prepared = [];
     const created = [];
     for (const r of validRows) {
       const loginId = randomId('ARX-STU-', 6);
       const password = randomPassword(18);
       const h = await hashPassword(password);
-      const { data: u, error: ue } = await db.from('school_users').insert({
-        school_id: user.school_id, role: 'student', login_id: loginId, full_name: r.full_name,
-        password_salt: h.password_salt, password_hash: h.password_hash, active: true
-      }).select('id').single();
-      if (ue) throw new Error('Student insert failed');
-      await db.from('student_profiles').insert({ school_id: user.school_id, user_id: u.id, class_id: classId, roll_no: r.roll_no, mobile: r.mobile, house: r.house });
+      prepared.push({ ...r, loginId, password, password_salt: h.password_salt, password_hash: h.password_hash });
       created.push({ fullName: r.full_name, rollNo: r.roll_no || '', loginId, password });
+    }
+    // Prefer atomic transactional RPC when provisioned
+    let committedViaRpc = false;
+    if (typeof db.rpc === 'function') {
+      const sqlRows = prepared.map(p => ({
+        login_id: p.loginId, full_name: p.full_name, password_salt: p.password_salt, password_hash: p.password_hash,
+        class_id: classId, roll_no: p.roll_no, mobile: p.mobile, house: p.house
+      }));
+      const { data: rpcRes, error: rpcErr } = await db.rpc('bulk_create_student_accounts', {
+        p_school_id: user.school_id, p_created_by: user.id, p_students: sqlRows
+      });
+      if (!rpcErr && rpcRes?.ok === true && Number(rpcRes.count) === prepared.length) {
+        committedViaRpc = true;
+      } else if (rpcErr && !isMissingRpcError(rpcErr)) {
+        if (rpcErr.code === '23505') fail(409, 'Conflict with an existing student ID or roll number. No students were imported.');
+        throw new Error('Atomic student import failed. No students were imported.');
+      } else if (rpcRes && rpcRes.ok === false) {
+        fail(409, 'Student import conflict detected. No students were imported.');
+      }
+    }
+    // Atomic batch insert + compensating rollback fallback
+    if (!committedViaRpc) {
+      const userInsertRows = prepared.map(p => ({
+        school_id: user.school_id, role: 'student', login_id: p.loginId, full_name: p.full_name,
+        password_salt: p.password_salt, password_hash: p.password_hash, active: true
+      }));
+      const { data: insertedUsers, error: ue } = await db.from('school_users').insert(userInsertRows).select('id,login_id');
+      if (ue || !insertedUsers || insertedUsers.length !== prepared.length) {
+        if (insertedUsers?.length) {
+          await db.from('school_users').delete().eq('school_id', user.school_id).in('id', insertedUsers.map(x => x.id));
+        }
+        if (ue?.code === '23505') fail(409, 'Conflict with an existing student login ID. No students were imported.');
+        throw new Error('Student account batch insert failed. No students were imported.');
+      }
+      const idByLogin = new Map(insertedUsers.map(u => [u.login_id, u.id]));
+      const profileRows = prepared.map(p => ({
+        school_id: user.school_id, user_id: idByLogin.get(p.loginId), class_id: classId,
+        roll_no: p.roll_no, mobile: p.mobile, house: p.house
+      }));
+      const { error: pe } = await db.from('student_profiles').insert(profileRows);
+      if (pe) {
+        // Roll back ALL created student accounts so partial import cannot happen
+        await db.from('student_profiles').delete().eq('school_id', user.school_id).in('user_id', insertedUsers.map(x => x.id));
+        await db.from('school_users').delete().eq('school_id', user.school_id).in('id', insertedUsers.map(x => x.id));
+        if (pe.code === '23505') fail(409, 'A roll number already exists in this class. No students were imported.');
+        throw new Error('Student profile batch insert failed. All changes were rolled back.');
+      }
     }
     await audit(db, user, 'import_students_committed', 'class', classId, { count: created.length });
     return { ok: true, imported: created.length, credentials: created };
@@ -1411,17 +1933,23 @@ async function importValidateAndCommit(db, user, body, commit = false) {
     if (!commit) return { ok: true, total: rows.length, validCount: validRows.length, errorCount: errors.length, errors, preview: validRows.slice(0, 20) };
     if (errors.length) fail(400, `Fix ${errors.length} invalid or duplicate row(s) before committing.`);
     const prefixes = { teacher: 'ARX-TCH-', librarian: 'ARX-LIB-', accountant: 'ARX-FIN-', transport_manager: 'ARX-TRN-', hr_manager: 'ARX-HR-', admissions_officer: 'ARX-ADM-', staff: 'ARX-STF-' };
+    const staffInsertRows = [];
     const created = [];
     for (const r of validRows) {
       const loginId = randomId(prefixes[r.role] || 'ARX-STF-', 6);
       const password = randomPassword(20);
       const h = await hashPassword(password);
-      const { error: ue } = await db.from('school_users').insert({
+      staffInsertRows.push({
         school_id: user.school_id, role: r.role, login_id: loginId, email: r.email, full_name: r.full_name,
         password_salt: h.password_salt, password_hash: h.password_hash, active: true
       });
-      if (ue) throw new Error('Staff insert failed');
       created.push({ fullName: r.full_name, className: r.role, loginId, password });
+    }
+    // Single multi-row INSERT is atomic in PostgreSQL (all-or-nothing)
+    const { error: ue } = await db.from('school_users').insert(staffInsertRows);
+    if (ue) {
+      if (ue.code === '23505') fail(409, 'One or more staff emails or login IDs conflict with existing accounts. No staff were imported.');
+      throw new Error('Staff import failed. No staff accounts were created.');
     }
     await audit(db, user, 'import_staff_committed', 'school_user', null, { count: created.length });
     return { ok: true, imported: created.length, credentials: created };
@@ -1505,18 +2033,52 @@ async function importValidateAndCommit(db, user, body, commit = false) {
     });
     if (!commit) return { ok: true, total: rows.length, validCount: validRows.length, errorCount: errors.length, errors, preview: validRows.slice(0, 20) };
     if (errors.length) fail(400, `Fix ${errors.length} invalid or duplicate row(s) before committing.`);
+    const prepared = [];
     const created = [];
     for (const r of validRows) {
       const loginId = randomId('ARX-PAR-', 6);
       const password = randomPassword(18);
       const h = await hashPassword(password);
-      const { data: u, error: ue } = await db.from('school_users').insert({
-        school_id: user.school_id, role: 'parent', login_id: loginId, email: r.email, full_name: r.full_name,
-        password_salt: h.password_salt, password_hash: h.password_hash, active: true
-      }).select('id').single();
-      if (ue) throw new Error('Parent account insert failed');
-      await db.from('parent_student_links').insert({ school_id: user.school_id, parent_id: u.id, student_id: r.student_id });
+      prepared.push({ ...r, loginId, password, password_salt: h.password_salt, password_hash: h.password_hash });
       created.push({ fullName: r.full_name, className: `Parent of ${r.student_name}`, loginId, password });
+    }
+    let committedViaRpc = false;
+    if (typeof db.rpc === 'function') {
+      const { data: rpcRes, error: rpcErr } = await db.rpc('import_parents_atomic', {
+        p_school_id: user.school_id,
+        p_parents: prepared.map(p => ({
+          login_id: p.loginId, full_name: p.full_name, email: p.email,
+          password_salt: p.password_salt, password_hash: p.password_hash, student_id: p.student_id
+        }))
+      });
+      if (!rpcErr && rpcRes?.ok === true) {
+        committedViaRpc = true;
+      } else if (rpcErr && !isMissingRpcError(rpcErr)) {
+        if (rpcErr.code === '23505') fail(409, 'Parent email or login conflict. No parents were imported.');
+        throw new Error('Atomic parent import failed. No parents were imported.');
+      }
+    }
+    if (!committedViaRpc) {
+      const { data: insertedParents, error: ue } = await db.from('school_users').insert(prepared.map(p => ({
+        school_id: user.school_id, role: 'parent', login_id: p.loginId, email: p.email, full_name: p.full_name,
+        password_salt: p.password_salt, password_hash: p.password_hash, active: true
+      }))).select('id,login_id');
+      if (ue || !insertedParents || insertedParents.length !== prepared.length) {
+        if (insertedParents?.length) {
+          await db.from('school_users').delete().eq('school_id', user.school_id).in('id', insertedParents.map(x => x.id));
+        }
+        if (ue?.code === '23505') fail(409, 'Parent email or login conflict. No parents were imported.');
+        throw new Error('Parent account batch insert failed. No parents were imported.');
+      }
+      const idByLogin = new Map(insertedParents.map(u => [u.login_id, u.id]));
+      const linkRows = prepared.map(p => ({ school_id: user.school_id, parent_id: idByLogin.get(p.loginId), student_id: p.student_id }));
+      const { error: le } = await db.from('parent_student_links').insert(linkRows);
+      if (le) {
+        // Roll back ALL created parent accounts so no orphan parents remain
+        await db.from('parent_student_links').delete().eq('school_id', user.school_id).in('parent_id', insertedParents.map(x => x.id));
+        await db.from('school_users').delete().eq('school_id', user.school_id).in('id', insertedParents.map(x => x.id));
+        throw new Error('Parent-student link insert failed. All changes were rolled back.');
+      }
     }
     await audit(db, user, 'import_parents_committed', 'school_user', null, { count: created.length });
     return { ok: true, imported: created.length, credentials: created };
@@ -1557,16 +2119,17 @@ async function importValidateAndCommit(db, user, body, commit = false) {
 
   if (importType === 'marks') {
     requireUser(user, ['principal', 'teacher']);
-    const allowedClasses = user.role === 'teacher' ? new Set(await teacherClassIds(db, user)) : null;
-    const [students, profiles, assessments] = await Promise.all([
+    const [allowedClasses, teacherAuthSubj, students, profiles, assessments] = await Promise.all([
+      user.role === 'teacher' ? teacherClassIds(db, user).then(ids => new Set(ids)) : Promise.resolve(null),
+      user.role === 'teacher' ? teacherAuthorizedSubjects(db, user) : Promise.resolve(null),
       qRows(db.from('school_users').select('id,login_id,full_name').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).limit(2000), 'marks imp students'),
       qRows(db.from('student_profiles').select('user_id,class_id').eq('school_id', user.school_id).limit(2000), 'marks imp profiles'),
-      qRows(db.from('assessments').select('id,title,class_id,max_marks').eq('school_id', user.school_id).limit(500), 'marks imp assessments')
+      qRows(db.from('assessments').select('*').eq('school_id', user.school_id).limit(500), 'marks imp assessments')
     ]);
     const byLogin = new Map(students.map(s => [String(s.login_id).toUpperCase(), s]));
     const classByStu = new Map(profiles.map(p => [p.user_id, p.class_id]));
     const assById = new Map(assessments.map(a => [a.id, a]));
-    const assByTitleClass = new Map(assessments.map(a => [`${a.class_id}|${String(a.title || '').trim().toLowerCase()}`, a]));
+    const assByTitleClass = new Map(assessments.map(a => [`${a.class_id}|${String(assessmentTitleOf(a)).trim().toLowerCase()}`, a]));
     rows.forEach((r, idx) => {
       const stuLogin = String(r.student_login_id || r.login_id || '').trim().toUpperCase();
       const stu = byLogin.get(stuLogin);
@@ -1576,17 +2139,29 @@ async function importValidateAndCommit(db, user, body, commit = false) {
       const rawAss = String(r.assessment_id || r.assessment_title || r.assessment || '').trim();
       const ass = assById.get(rawAss) || assByTitleClass.get(`${cid}|${rawAss.toLowerCase()}`);
       if (!ass || ass.class_id !== cid) return errors.push({ row: idx + 1, field: 'assessment_title', message: `Assessment "${rawAss || '—'}" not found for student's class.` });
-      const m = Number(r.marks ?? r.marks_obtained);
-      const maxM = Number(ass.max_marks);
+      // Strictly validate teacher-to-class-to-subject assignment for every imported mark row
+      if (teacherAuthSubj && (!ass.subject_id || !teacherAuthSubj.classSubjectPairs.has(`${ass.class_id}:${ass.subject_id}`))) {
+        return errors.push({ row: idx + 1, field: 'assessment_title', message: `You are not authorised for "${assessmentTitleOf(ass)}"'s subject.` });
+      }
+      const m = Number(r.marks ?? r.marks_obtained ?? r.obtained_marks);
+      const maxM = assessmentMaxMarksOf(ass);
       if (!Number.isFinite(m) || m < 0 || m > maxM) return errors.push({ row: idx + 1, field: 'marks', message: `Marks must be between 0 and ${maxM}.` });
       const key = `${stu.id}|${ass.id}`;
       if (seenKeys.has(key)) return errors.push({ row: idx + 1, field: 'marks', message: 'Duplicate student+assessment row in upload.' });
       seenKeys.add(key);
-      validRows.push({ school_id: user.school_id, assessment_id: ass.id, student_id: stu.id, marks_obtained: Math.round(m * 100) / 100, entered_by: user.id });
+      validRows.push({
+        school_id: user.school_id, class_id: cid, assessment_id: ass.id, student_id: stu.id,
+        obtained_marks: Math.round(m * 100) / 100, recorded_by: user.id, is_published: true, published_at: new Date().toISOString()
+      });
     });
     if (!commit) return { ok: true, total: rows.length, validCount: validRows.length, errorCount: errors.length, errors, preview: validRows.slice(0, 20) };
     if (errors.length) fail(400, `Fix ${errors.length} invalid or duplicate row(s) before committing.`);
-    const { error } = await db.from('assessment_scores').upsert(validRows, { onConflict: 'assessment_id,student_id' });
+    let { error } = await db.from('assessment_scores').upsert(validRows, { onConflict: 'assessment_id,student_id' });
+    if (error && (String(error.code || '') === '42703' || String(error.message || '').toLowerCase().includes('column'))) {
+      const compatRows = validRows.map(({ is_published, published_at, ...rest }) => rest);
+      const retry = await db.from('assessment_scores').upsert(compatRows, { onConflict: 'assessment_id,student_id' });
+      error = retry.error;
+    }
     if (error) throw new Error('Marks import failed');
     await audit(db, user, 'import_marks_committed', 'assessment_scores', null, { count: validRows.length });
     return { ok: true, imported: validRows.length };
@@ -1624,14 +2199,18 @@ async function unifiedCalendar(db, user, body) {
       : Promise.resolve([])
   ]);
 
+  const visCtx = { familyClassIds, teacherClassIds: tClassIds || [], linkedStudentIds: linkedIds };
   const items = [];
   for (const r of modRows) {
     const d = r.data || {};
     if (r.module_key === 'calendar' && d.event_date >= start && d.event_date <= end) {
-      items.push({ id: r.id, date: d.event_date, endDate: d.event_date, type: d.event_type || 'event', title: r.title, detail: d.description || '', time: d.start_time || '' });
+      if (!canRoleViewCalendarRecord(user, r, visCtx)) continue;
+      items.push({ id: r.id, date: d.event_date, endDate: d.event_date, type: d.event_type || 'event', audience: d.audience || 'whole_school', title: r.title, detail: d.description || '', time: d.start_time || '' });
     } else if (r.module_key === 'holidays' && d.start_date <= end && (d.end_date || d.start_date) >= start) {
+      if (!canRoleViewCalendarRecord(user, r, visCtx)) continue;
       items.push({ id: r.id, date: d.start_date, endDate: d.end_date || d.start_date, type: 'holiday', title: r.title, detail: d.notes || '' });
     } else if (r.module_key === 'events' && d.start_date >= start && d.start_date <= end && d.status !== 'cancelled') {
+      if (!canRoleViewCalendarRecord(user, r, visCtx)) continue;
       items.push({ id: r.id, date: d.start_date, endDate: d.end_date || d.start_date, type: 'event', title: r.title, detail: d.venue ? `Venue: ${d.venue}` : '' });
     } else if (r.module_key === 'homework' && d.due_date >= start && d.due_date <= end && d.status !== 'draft') {
       if (isFamily && !familyClassIds.includes(r.class_id)) continue;
@@ -1660,49 +2239,7 @@ async function unifiedCalendar(db, user, body) {
 async function runSmartReminders(db, user) {
   requireUser(user, ['principal', 'hr_manager', 'accountant', 'librarian', 'transport_manager']);
   await rateLimit(`reminders:${user.school_id}`, 10, 300);
-  const today = todayIso();
-  const in3Days = addDaysIso(today, 3);
-  const in14Days = addDaysIso(today, 14);
-  let sentCount = 0;
-
-  const existingToday = await qRows(
-    db.from('user_notifications').select('user_id,title').eq('school_id', user.school_id).eq('attendance_date', today).limit(1000),
-    'dedupe notifs'
-  );
-  const dedupe = new Set(existingToday.map(n => `${n.user_id}|${n.title}`));
-
-  async function pushUnique(userId, title, body, status) {
-    const key = `${userId}|${title}`;
-    if (dedupe.has(key)) return;
-    dedupe.add(key);
-    await db.from('user_notifications').insert({
-      school_id: user.school_id, user_id: userId, title: safeText(title, 140), body: safeText(body, 400),
-      status, attendance_date: today, is_read: false
-    });
-    sentCount++;
-  }
-
-  // 1. Overdue library books
-  const overdueLoans = await qRows(db.from('library_loans').select('id,student_id,due_date,book_id').eq('school_id', user.school_id).is('returned_at', null).lt('due_date', today).limit(100), 'overdue loans');
-  for (const l of overdueLoans) {
-    await pushUnique(l.student_id, 'Reminder: Overdue Library Book', `Your library book was due on ${l.due_date}. Please return it to the library.`, 'library');
-  }
-
-  // 2. Upcoming fee due dates (within 3 days)
-  const dueFees = await qRows(db.from('fee_invoices').select('id,student_id,fee_head,due_date,invoice_no').eq('school_id', user.school_id).neq('status', 'paid').neq('status', 'cancelled').gte('due_date', today).lte('due_date', in3Days).limit(100), 'due fees');
-  for (const f of dueFees) {
-    await pushUnique(f.student_id, `Fee Due Soon: ${f.fee_head}`, `Invoice ${f.invoice_no} is due on ${f.due_date}.`, 'fees');
-  }
-
-  // 3. Expiring documents (within 14 days) -> notify principal & HR
-  const docs = await qRows(db.from('school_module_records').select('id,title,data').eq('school_id', user.school_id).eq('module_key', 'documents').neq('status', 'archived').limit(200), 'expiring docs');
-  const expDocs = docs.filter(d => d.data?.expiry_date && d.data.expiry_date >= today && d.data.expiry_date <= in14Days);
-  if (expDocs.length) {
-    await pushUnique(user.id, `${expDocs.length} Document(s) Expiring Soon`, `Documents expiring by ${in14Days}: ${expDocs.slice(0, 3).map(d => d.title).join(', ')}.`, 'document');
-  }
-
-  await audit(db, user, 'smart_reminders_run', 'notifications', null, { sentCount });
-  return { ok: true, sentCount };
+  return await runSmartRemindersForSchool(db, user.school_id, user);
 }
 
 // ============================================================
@@ -1711,8 +2248,85 @@ async function runSmartReminders(db, user) {
 async function certificateNextNumber(db, user, body) {
   requireUser(user, ['principal', 'admissions_officer']);
   const year = new Date().getFullYear();
-  const existing = await qRows(db.from('school_module_records').select('id').eq('school_id', user.school_id).eq('module_key', 'certificates').limit(2000), 'cert count');
-  const seq = String(existing.length + 1).padStart(4, '0');
+  let nextSeqNum = null;
+
+  // 1. Prefer atomic Postgres sequence RPC (`next_certificate_number`)
+  if (typeof db.rpc === 'function') {
+    const { data: rpcRes, error: rpcErr } = await db.rpc('next_certificate_number', {
+      p_school_id: user.school_id,
+      p_year: year
+    });
+    if (!rpcErr && rpcRes != null) {
+      const val = typeof rpcRes === 'object' ? (rpcRes.next_value ?? rpcRes.seq) : rpcRes;
+      if (Number.isInteger(Number(val)) && Number(val) > 0) nextSeqNum = Number(val);
+    } else if (rpcErr && !isMissingRpcError(rpcErr)) {
+      throw new Error('Atomic certificate number generation failed.');
+    }
+  }
+
+  // 2. Optimistic-concurrency atomic counter fallback using deterministic PK + version-guarded school_module_records
+  if (nextSeqNum === null) {
+    const seqTitle = `CERT-${year}`;
+    const h = crypto.createHash('sha256').update(`cert-seq:${user.school_id}:${year}`).digest('hex');
+    const seqRowId = `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const seqRow = await qOne(
+        db.from('school_module_records').select('id,data,version')
+          .eq('school_id', user.school_id).eq('module_key', 'certificate_sequences').eq('id', seqRowId).maybeSingle(),
+        'cert sequence lookup'
+      );
+      if (seqRow) {
+        const nextVal = Math.max(1, Number(seqRow.data?.last_value || 0) + 1);
+        const { data: updated, error: uErr } = await db.from('school_module_records').update({
+          data: { year, last_value: nextVal },
+          updated_by: user.id,
+          updated_at: new Date().toISOString(),
+          version: (seqRow.version || 1) + 1
+        }).eq('id', seqRow.id).eq('school_id', user.school_id).eq('version', seqRow.version).select('id,version').maybeSingle();
+        if (uErr) throw new Error('Certificate sequence increment failed.');
+        if (updated) {
+          nextSeqNum = nextVal;
+          break;
+        }
+        // Version conflict — retry immediately
+      } else {
+        // Initialize from max existing certificate number for this year
+        const existingCerts = await qRows(
+          db.from('school_module_records').select('data').eq('school_id', user.school_id).eq('module_key', 'certificates').limit(2000),
+          'cert max scan'
+        );
+        const re = new RegExp(`^CERT-${year}-(\\d+)$`);
+        let maxNum = 0;
+        for (const c of existingCerts) {
+          const m = String(c.data?.certificate_number || '').match(re);
+          if (m) maxNum = Math.max(maxNum, Number(m[1]));
+        }
+        const initialVal = Math.max(maxNum, existingCerts.length) + 1;
+        const { data: inserted, error: iErr } = await db.from('school_module_records').insert({
+          id: seqRowId,
+          school_id: user.school_id,
+          module_key: 'certificate_sequences',
+          title: seqTitle,
+          data: { year, last_value: initialVal },
+          status: 'active',
+          version: 1,
+          created_by: user.id,
+          updated_by: user.id
+        }).select('id').maybeSingle();
+        if (!iErr && inserted) {
+          nextSeqNum = initialVal;
+          break;
+        }
+        if (iErr && iErr.code !== '23505') throw new Error('Certificate sequence initialization failed.');
+        // Concurrent initialization collided on primary key — loop and increment atomically
+      }
+    }
+    if (nextSeqNum === null) {
+      fail(409, 'Could not allocate a unique certificate number due to concurrent requests. Please retry.');
+    }
+  }
+
+  const seq = String(nextSeqNum).padStart(4, '0');
   const certificateNumber = `CERT-${year}-${seq}`;
   let studentInfo = null;
   if (body.studentId && validUuid(body.studentId)) {
@@ -1744,27 +2358,77 @@ async function inventoryAdjustStock(db, user, body) {
   if (!Number.isFinite(qty) || qty <= 0 || qty > 1000000) fail(400, 'Quantity must be greater than zero.');
   const counterparty = body.counterparty ? textField(body.counterparty, 'Supplier / recipient', 0, 180) : '';
   const notes = body.notes ? textField(body.notes, 'Notes', 0, 1000) : '';
+  const expectedVersion = body.expectedVersion !== undefined && body.expectedVersion !== null ? Number(body.expectedVersion) : null;
 
   const item = await qOne(db.from('school_module_records').select('*').eq('id', itemId).eq('school_id', user.school_id).eq('module_key', 'inventory').maybeSingle(), 'inv item');
   if (!item) fail(404, 'Inventory item not found.');
+  if (expectedVersion !== null && Number.isFinite(expectedVersion) && item.version !== expectedVersion) {
+    fail(409, 'This inventory item was modified by another user. Refresh and try again.');
+  }
+
   const currentQty = Number(item.data?.quantity || 0);
   const delta = ['received', 'returned'].includes(movementType) ? qty : -qty;
-  const newQty = Math.max(0, currentQty + delta);
+  const newQty = currentQty + delta;
 
+  // NEVER silently clamp stock below zero!
+  if (newQty < 0) {
+    fail(400, `Insufficient stock: current quantity is ${currentQty}, cannot deduct ${qty}.`);
+  }
+
+  // 1. Prefer atomic transactional Postgres RPC when provisioned
+  if (typeof db.rpc === 'function') {
+    const { data: rpcRes, error: rpcErr } = await db.rpc('inventory_adjust_stock_atomic', {
+      p_school_id: user.school_id,
+      p_actor_id: user.id,
+      p_actor_name: user.full_name,
+      p_item_id: itemId,
+      p_expected_version: item.version,
+      p_movement_type: movementType,
+      p_delta: delta,
+      p_counterparty: counterparty,
+      p_notes: notes
+    });
+    if (!rpcErr && rpcRes?.ok) {
+      await audit(db, user, 'inventory_stock_adjusted', 'inventory', itemId, { movementType, delta, balanceAfter: rpcRes.new_quantity, transactional: true });
+      return { ok: true, itemId, previousQuantity: rpcRes.previous_quantity, newQuantity: rpcRes.new_quantity, version: rpcRes.version };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      throw new Error('Atomic stock update failed.');
+    }
+    if (rpcRes && rpcRes.ok === false) {
+      if (rpcRes.error === 'insufficient_stock') fail(400, `Insufficient stock: current quantity is ${rpcRes.current_quantity ?? currentQty}.`);
+      if (rpcRes.error === 'version_conflict') fail(409, 'Inventory stock was modified concurrently by another user. Refresh and try again.');
+      fail(400, 'Stock update could not be completed.');
+    }
+  }
+
+  // 2. Optimistic-concurrency guarded update + movement insert with rollback
   const updatedData = { ...(item.data || {}), quantity: newQty };
-  const { error: uErr } = await db.from('school_module_records').update({
-    data: updatedData, updated_by: user.id, updated_at: new Date().toISOString(), version: item.version + 1
-  }).eq('id', itemId).eq('school_id', user.school_id).eq('version', item.version);
-  if (uErr) throw new Error('Stock update failed');
+  const nextVersion = (item.version || 1) + 1;
+  const { data: updated, error: uErr } = await db.from('school_module_records').update({
+    data: updatedData, updated_by: user.id, updated_at: new Date().toISOString(), version: nextVersion
+  }).eq('id', itemId).eq('school_id', user.school_id).eq('version', item.version).select('id,version').maybeSingle();
+  if (uErr) throw new Error('Stock update failed.');
+  if (!updated) {
+    fail(409, 'Inventory stock was modified concurrently by another user. Refresh and try again.');
+  }
 
-  await db.from('school_module_records').insert({
+  const { error: movErr } = await db.from('school_module_records').insert({
     school_id: user.school_id, module_key: 'inventory_movements',
     title: `${movementType.toUpperCase()}: ${item.title} (${delta > 0 ? '+' : ''}${delta})`,
     data: { item_id: itemId, item_name: item.title, movement_type: movementType, quantity_delta: delta, balance_after: newQty, actor_name: user.full_name, counterparty, notes },
     status: 'active', created_by: user.id, updated_by: user.id
   });
-  await audit(db, user, 'inventory_stock_adjusted', 'inventory', itemId, { movementType, delta, balanceAfter: newQty });
-  return { ok: true, itemId, previousQuantity: currentQty, newQuantity: newQty };
+  if (movErr) {
+    // Compensate: restore previous quantity so inventory and movement history never diverge
+    await db.from('school_module_records').update({
+      data: item.data, updated_by: user.id, updated_at: new Date().toISOString(), version: nextVersion + 1
+    }).eq('id', itemId).eq('school_id', user.school_id).eq('version', nextVersion);
+    throw new Error('Inventory movement history insert failed. Stock change was rolled back.');
+  }
+
+  await audit(db, user, 'inventory_stock_adjusted', 'inventory', itemId, { movementType, delta, balanceAfter: newQty, version: updated.version });
+  return { ok: true, itemId, previousQuantity: currentQty, newQuantity: newQty, version: updated.version };
 }
 
 async function activityHistory(db, user, body) {
@@ -1789,28 +2453,88 @@ async function activityHistory(db, user, body) {
   };
 }
 
+const BACKUP_REQUIRED_DATASETS = [
+  'classes', 'subjects', 'users', 'profiles',
+  'teacherAssignments', 'teacherEditPermissions', 'parentLinks',
+  'assessments', 'assessmentScores', 'attendance', 'periodAttendance',
+  'studentRemarks', 'feeInvoices', 'feePayments',
+  'libraryBooks', 'libraryLoans', 'moduleRecords', 'notifications', 'auditEvents'
+];
+
 async function exportSchoolBackup(db, user) {
   requireUser(user, ['principal']);
   await rateLimit(`backup:${user.id}`, 5, 3600);
-  const [school, classes, subjects, users, profiles, assessments, moduleRecords, fees, books] = await Promise.all([
-    qOne(db.from('schools').select('id,name,school_code,created_at').eq('id', user.school_id).single(), 'bk school'),
-    qRows(db.from('school_classes').select('id,name,section,created_at').eq('school_id', user.school_id).limit(1000), 'bk classes'),
-    qRows(db.from('school_subjects').select('id,name,class_id,teacher_id').eq('school_id', user.school_id).limit(1000), 'bk subjects'),
+  const sid = user.school_id;
+  const [
+    school, classes, subjects, users, profiles,
+    teacherAssignments, teacherEditPermissions, parentLinks,
+    assessments, assessmentScores, attendance, periodAttendance,
+    studentRemarks, feeInvoices, feePayments,
+    libraryBooks, libraryLoans, moduleRecords, notifications, auditEvents
+  ] = await Promise.all([
+    qOne(db.from('schools').select('id,name,school_code,created_at').eq('id', sid).single(), 'bk school'),
+    fetchAllSchoolRows(db, 'school_classes', 'id,school_id,name,section,created_at', sid, 'bk classes'),
+    fetchAllSchoolRows(db, 'school_subjects', 'id,school_id,name,class_id,teacher_id', sid, 'bk subjects'),
     // Strictly omit password_hash & password_salt!
-    qRows(db.from('school_users').select('id,role,login_id,email,full_name,active,created_at').eq('school_id', user.school_id).limit(3000), 'bk users'),
-    qRows(db.from('student_profiles').select('user_id,class_id,roll_no,house,date_of_birth').eq('school_id', user.school_id).limit(3000), 'bk profiles'),
-    qRows(db.from('assessments').select('id,title,class_id,subject_id,max_marks,assessment_date,assessment_type').eq('school_id', user.school_id).limit(1000), 'bk assessments'),
-    qRows(db.from('school_module_records').select('id,module_key,title,data,status,student_id,class_id,version,created_at,updated_at').eq('school_id', user.school_id).limit(3000), 'bk modules'),
-    qRows(db.from('fee_invoices').select('id,student_id,invoice_no,academic_year,fee_head,amount,discount_amount,due_date,status').eq('school_id', user.school_id).limit(2000), 'bk fees'),
-    qRows(db.from('library_books').select('id,title,author,isbn,category,total_copies,available_copies,status').eq('school_id', user.school_id).limit(2000), 'bk books')
+    fetchAllSchoolRows(db, 'school_users', 'id,school_id,role,login_id,email,full_name,active,created_at', sid, 'bk users'),
+    fetchAllSchoolRows(db, 'student_profiles', 'user_id,school_id,class_id,roll_no,house,date_of_birth,mobile,address', sid, 'bk profiles'),
+    fetchAllSchoolRows(db, 'teacher_class_assignments', 'id,school_id,teacher_id,class_id', sid, 'bk teacher assignments'),
+    fetchAllSchoolRows(db, 'teacher_edit_permissions', 'id,school_id,teacher_id,class_id,can_edit', sid, 'bk teacher edit perms'),
+    fetchAllSchoolRows(db, 'parent_student_links', 'id,school_id,parent_id,student_id', sid, 'bk parent links'),
+    fetchAllSchoolRows(db, 'assessments', '*', sid, 'bk assessments'),
+    fetchAllSchoolRows(db, 'assessment_scores', '*', sid, 'bk assessment scores'),
+    fetchAllSchoolRows(db, 'attendance', '*', sid, 'bk attendance'),
+    fetchAllSchoolRows(db, 'period_attendance', '*', sid, 'bk period attendance'),
+    fetchAllSchoolRows(db, 'student_remarks', '*', sid, 'bk student remarks'),
+    fetchAllSchoolRows(db, 'fee_invoices', '*', sid, 'bk fee invoices'),
+    fetchAllSchoolRows(db, 'fee_payments', '*', sid, 'bk fee payments'),
+    fetchAllSchoolRows(db, 'library_books', '*', sid, 'bk library books'),
+    fetchAllSchoolRows(db, 'library_loans', '*', sid, 'bk library loans'),
+    fetchAllSchoolRows(db, 'school_module_records', 'id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at', sid, 'bk modules'),
+    fetchAllSchoolRows(db, 'user_notifications', 'id,school_id,user_id,student_id,title,body,attendance_date,status,is_read,created_at', sid, 'bk notifications'),
+    fetchAllSchoolRows(db, 'audit_events', 'id,school_id,actor_user_id,action,entity_type,entity_id,metadata,created_at', sid, 'bk audit events')
   ]);
-  await audit(db, user, 'school_backup_exported', 'school', user.school_id, { users: users.length, classes: classes.length, moduleRecords: moduleRecords.length });
-  return {
-    ok: true,
+
+  const payload = {
     exportedAt: new Date().toISOString(),
-    schemaVersion: 'arixschool-2.0',
-    school, classes, subjects, users, profiles, assessments, moduleRecords, fees, books
+    schemaVersion: 'arixschool-2.1',
+    school,
+    classes,
+    subjects,
+    users,
+    profiles,
+    teacherAssignments,
+    teacherEditPermissions,
+    parentLinks,
+    assessments,
+    assessmentScores,
+    attendance,
+    periodAttendance,
+    studentRemarks,
+    feeInvoices,
+    fees: feeInvoices, // backward-compatible alias
+    feePayments,
+    libraryBooks,
+    books: libraryBooks, // backward-compatible alias
+    libraryLoans,
+    moduleRecords,
+    notifications,
+    auditEvents
   };
+  const checksum = canonicalBackupChecksum(payload);
+  const signature = transcriptSignature(`${sid}:${payload.exportedAt}:${checksum}`);
+
+  await audit(db, user, 'school_backup_exported', 'school', sid, {
+    schemaVersion: payload.schemaVersion,
+    users: users.length,
+    classes: classes.length,
+    attendance: attendance.length,
+    assessmentScores: assessmentScores.length,
+    feePayments: feePayments.length,
+    moduleRecords: moduleRecords.length,
+    checksum
+  });
+  return { ok: true, ...payload, checksum, signature };
 }
 
 // ============================================================
@@ -1868,29 +2592,187 @@ async function resolveFollowup(db, user, body) {
   return { ok: true, id, status: 'resolved' };
 }
 
+function validateBackupObject(bk, schoolId) {
+  const issues = [];
+  if (!bk || typeof bk !== 'object') {
+    return { valid: false, counts: {}, issues: ['Backup must be a valid JSON object.'] };
+  }
+  if (bk.schemaVersion !== 'arixschool-2.1') {
+    issues.push(`Incomplete or unsupported schema version "${String(bk.schemaVersion || 'missing')}". Expected "arixschool-2.1" complete backup.`);
+  }
+  if (!bk.school || bk.school.id !== schoolId) {
+    issues.push('Backup school ID does not match your current school.');
+  }
+  const counts = {};
+  for (const k of BACKUP_REQUIRED_DATASETS) {
+    if (!Array.isArray(bk[k])) {
+      issues.push(`Missing or invalid "${k}" dataset array.`);
+    } else {
+      counts[k] = bk[k].length;
+      const foreignRow = bk[k].find(r => r && r.school_id && r.school_id !== schoolId);
+      if (foreignRow) issues.push(`Dataset "${k}" contains record(s) belonging to a different school.`);
+    }
+  }
+  const hasSecrets = Array.isArray(bk.users) && bk.users.some(u => u && (u.password_hash || u.password_salt));
+  if (hasSecrets) issues.push('Security warning: backup contains password hash fields.');
+
+  if (bk.checksum) {
+    const expectedChecksum = canonicalBackupChecksum(bk);
+    if (bk.checksum !== expectedChecksum) {
+      issues.push('Integrity checksum mismatch: backup file may be corrupted or tampered with.');
+    }
+  } else {
+    issues.push('Missing backup integrity checksum.');
+  }
+  return { valid: issues.length === 0, counts, issues };
+}
+
 async function verifySchoolBackup(db, user, body) {
   requireUser(user, ['principal']);
   const bk = body.backup;
   if (!bk || typeof bk !== 'object') fail(400, 'Provide a valid backup JSON object.');
-  const issues = [];
-  if (bk.schemaVersion !== 'arixschool-2.0') issues.push(`Unexpected schema version: ${String(bk.schemaVersion || 'missing')}`);
-  if (!bk.school || bk.school.id !== user.school_id) issues.push('Backup school ID does not match your current school.');
-  const requiredArrays = ['classes', 'subjects', 'users', 'profiles', 'assessments', 'moduleRecords', 'fees', 'books'];
-  const counts = {};
-  for (const k of requiredArrays) {
-    if (!Array.isArray(bk[k])) issues.push(`Missing or invalid "${k}" array.`);
-    else counts[k] = bk[k].length;
+  const { valid, counts, issues } = validateBackupObject(bk, user.school_id);
+  await audit(db, user, 'school_backup_verified', 'school', user.school_id, { valid, issueCount: issues.length, schemaVersion: bk.schemaVersion });
+  return { ok: true, valid, schemaVersion: bk.schemaVersion || null, exportedAt: bk.exportedAt || null, schoolName: bk.school?.name || '', counts, issues };
+}
+
+async function restoreSchoolBackup(db, user, body) {
+  requireUser(user, ['principal']);
+  await rateLimit(`backup:restore:${user.id}`, 3, 3600);
+  const bk = body.backup;
+  const dryRun = body.dryRun === true;
+  const { valid, counts, issues } = validateBackupObject(bk, user.school_id);
+  if (!valid) {
+    fail(400, `Backup validation failed: ${issues.join(' ')}`);
   }
-  const hasSecrets = Array.isArray(bk.users) && bk.users.some(u => u && (u.password_hash || u.password_salt));
-  if (hasSecrets) issues.push('Security warning: backup contains password hash fields.');
-  await audit(db, user, 'school_backup_verified', 'school', user.school_id, { valid: issues.length === 0, issueCount: issues.length });
-  return { ok: true, valid: issues.length === 0, exportedAt: bk.exportedAt || null, schoolName: bk.school?.name || '', counts, issues };
+  if (dryRun) {
+    return { ok: true, dryRun: true, valid: true, schoolName: bk.school?.name || '', exportedAt: bk.exportedAt || null, counts };
+  }
+  if (body.confirmRestore !== true) {
+    fail(400, 'Explicit confirmation (confirmRestore: true) is required to restore a school backup.');
+  }
+
+  const sid = user.school_id;
+  const scopeRows = (arr) => (arr || []).map(r => ({ ...r, school_id: sid }));
+
+  // 1. Prefer atomic transactional Postgres RPC when provisioned
+  if (typeof db.rpc === 'function') {
+    const { data: rpcRes, error: rpcErr } = await db.rpc('restore_school_backup_tx', {
+      p_school_id: sid,
+      p_actor_id: user.id,
+      p_backup: bk
+    });
+    if (!rpcErr && rpcRes?.ok) {
+      await audit(db, user, 'school_backup_restored', 'school', sid, { counts, transactional: true, exportedAt: bk.exportedAt || null });
+      return { ok: true, restored: true, transactional: true, counts };
+    }
+    if (rpcErr && !isMissingRpcError(rpcErr)) {
+      throw new Error('Transactional backup restore failed. No data was modified.');
+    }
+  }
+
+  // 2. Foreign-key-ordered chunked upsert restore with strict school_id enforcement & error halting
+  const restoredCounts = {};
+  async function upsertChunked(table, rows, onConflict) {
+    if (!rows.length) {
+      restoredCounts[table] = 0;
+      return;
+    }
+    const CHUNK = 200;
+    let total = 0;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const slice = rows.slice(i, i + CHUNK);
+      const { error } = await db.from(table).upsert(slice, { onConflict });
+      if (error) {
+        const code = String(error.code || '');
+        if (code === '42P01' || code === 'PGRST205') return;
+        console.error(`[ArixSchool Restore] ${table} failed:`, error.code || error.message);
+        throw new Error(`Backup restore failed on table "${table}".`);
+      }
+      total += slice.length;
+    }
+    restoredCounts[table] = total;
+  }
+
+  // Step 1: Classes
+  await upsertChunked('school_classes', scopeRows(bk.classes), 'id');
+
+  // Step 2: Users (preserve existing password hashes; create locked random password for missing restored users; never deactivate current principal)
+  const existingUsers = await fetchAllSchoolRows(db, 'school_users', 'id', sid, 'restore existing users');
+  const existingUserIds = new Set(existingUsers.map(u => u.id));
+  const toUpdateUsers = [];
+  const toInsertUsers = [];
+  for (const u of scopeRows(bk.users)) {
+    const safeUser = {
+      id: u.id,
+      school_id: sid,
+      role: u.role,
+      login_id: u.login_id,
+      email: u.email || null,
+      full_name: u.full_name,
+      active: u.id === user.id ? true : Boolean(u.active)
+    };
+    if (existingUserIds.has(u.id)) {
+      toUpdateUsers.push(safeUser);
+    } else {
+      const lockedHash = await hashPassword(randomPassword(32));
+      toInsertUsers.push({ ...safeUser, password_salt: lockedHash.password_salt, password_hash: lockedHash.password_hash });
+    }
+  }
+  for (const u of toUpdateUsers) {
+    const { error } = await db.from('school_users').update({
+      role: u.role, login_id: u.login_id, email: u.email, full_name: u.full_name, active: u.active
+    }).eq('id', u.id).eq('school_id', sid);
+    if (error) throw new Error('Backup restore failed updating existing school users.');
+  }
+  if (toInsertUsers.length) {
+    await upsertChunked('school_users', toInsertUsers, 'id');
+  }
+  restoredCounts.school_users = toUpdateUsers.length + toInsertUsers.length;
+
+  // Step 3: Dependent operational tables in strict FK order
+  await upsertChunked('school_subjects', scopeRows(bk.subjects), 'id');
+  await upsertChunked('student_profiles', scopeRows(bk.profiles), 'user_id');
+  await upsertChunked('teacher_class_assignments', scopeRows(bk.teacherAssignments), 'id');
+  await upsertChunked('teacher_edit_permissions', scopeRows(bk.teacherEditPermissions), 'id');
+  await upsertChunked('parent_student_links', scopeRows(bk.parentLinks), 'id');
+  await upsertChunked('assessments', scopeRows(bk.assessments), 'id');
+  await upsertChunked('assessment_scores', scopeRows(bk.assessmentScores), 'assessment_id,student_id');
+  await upsertChunked('attendance', scopeRows(bk.attendance), 'student_id,attendance_date');
+  await upsertChunked('period_attendance', scopeRows(bk.periodAttendance), 'school_id,student_id,attendance_date,period_label');
+  await upsertChunked('student_remarks', scopeRows(bk.studentRemarks), 'id');
+  await upsertChunked('fee_invoices', scopeRows(bk.feeInvoices), 'id');
+  await upsertChunked('fee_payments', scopeRows(bk.feePayments), 'id');
+  await upsertChunked('library_books', scopeRows(bk.libraryBooks), 'id');
+  await upsertChunked('library_loans', scopeRows(bk.libraryLoans), 'id');
+  await upsertChunked('school_module_records', scopeRows(bk.moduleRecords), 'id');
+  await upsertChunked('user_notifications', scopeRows(bk.notifications), 'id');
+
+  await audit(db, user, 'school_backup_restored', 'school', sid, {
+    exportedAt: bk.exportedAt || null,
+    restoredCounts,
+    newUsersCreatedLocked: toInsertUsers.length
+  });
+  return {
+    ok: true,
+    restored: true,
+    transactional: false,
+    restoredCounts,
+    newUsersRequiringPasswordReset: toInsertUsers.length
+  };
+}
+
+async function importParseXlsx(user, body) {
+  requireUser(user, ['principal', 'teacher', 'accountant', 'librarian']);
+  const parsed = parseXlsxBase64(body.fileBase64, 250);
+  if (!parsed.rows.length) fail(400, 'The Excel (.xlsx) file contains no data rows.');
+  return { ok: true, sheetName: parsed.sheetName, headers: parsed.headers, rows: parsed.rows, count: parsed.rows.length };
 }
 
 const WRITE_ACTIONS = new Set([
   'approval_decide', 'enroll_applicant', 'rollover_execute', 'gradebook_save',
   'attendance_2_save', 'bulk_operation', 'import_commit', 'run_smart_reminders',
-  'inventory_adjust_stock', 'student_quick_update', 'resolve_followup'
+  'inventory_adjust_stock', 'student_quick_update', 'resolve_followup', 'restore_school_backup'
 ]);
 const recentIdemKeys = new Map();
 
@@ -1944,6 +2826,7 @@ async function handle(req, res) {
   if (action === 'attendance_2_save') return json(res, 200, await attendance2Save(db, user, body));
   if (action === 'attendance_2_monthly_report') return json(res, 200, await attendance2MonthlyReport(db, user, body));
   if (action === 'bulk_operation') return json(res, 200, await bulkOperation(db, user, body));
+  if (action === 'import_parse_xlsx') return json(res, 200, await importParseXlsx(user, body));
   if (action === 'import_validate') return json(res, 200, await importValidateAndCommit(db, user, body, false));
   if (action === 'import_commit') return json(res, 201, await importValidateAndCommit(db, user, body, true));
   if (action === 'unified_calendar') return json(res, 200, await unifiedCalendar(db, user, body));
@@ -1955,6 +2838,7 @@ async function handle(req, res) {
   if (action === 'student_quick_update') return json(res, 200, await studentQuickUpdate(db, user, body));
   if (action === 'resolve_followup') return json(res, 200, await resolveFollowup(db, user, body));
   if (action === 'verify_school_backup') return json(res, 200, await verifySchoolBackup(db, user, body));
+  if (action === 'restore_school_backup') return json(res, 200, await restoreSchoolBackup(db, user, body));
 
   fail(400, 'Unknown ArixSchool 2.0 action.');
 }
@@ -1962,4 +2846,24 @@ async function handle(req, res) {
 module.exports = async function v2Handler(req, res) {
   try { return await handle(req, res); }
   catch (error) { return sendError(res, error); }
+};
+module.exports._internals = {
+  todayDashboard,
+  globalSearch,
+  studentProfile360,
+  approvalDecide,
+  enrollApplicant,
+  rolloverExecute,
+  gradebookLoad,
+  gradebookSave,
+  attendance2Save,
+  importValidateAndCommit,
+  importParseXlsx,
+  unifiedCalendar,
+  runSmartReminders,
+  certificateNextNumber,
+  inventoryAdjustStock,
+  exportSchoolBackup,
+  verifySchoolBackup,
+  restoreSchoolBackup
 };

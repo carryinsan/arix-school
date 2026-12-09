@@ -33,3 +33,16 @@ npm run check
 - **Unified Student 360° Profile**: Complete student view with contextual actions, strict role isolation (restricted incidents Principal-only), print-ready fee receipts, and official PDF certificates.
 - **Attendance 2.0 & Advanced Gradebook 2.0**: One-screen daily/period roll call (Mark All Present, copy previous day, mandatory past-edit correction reason, monthly report & repeated-absence alerts) and spreadsheet-style gradebook with Tab/Arrow navigation and direct Excel paste.
 - **Administration & Operations 2.0**: 10-step School Setup Wizard, 1-click Admissions-to-Enrolment, Academic Year Rollover Assistant, Central Approvals Panel, Common Import Centre (validation & duplicate blocking), Smart Record Linking (no raw UUID entry), Bulk Class Fee Invoices, Inventory Stock Movement Audit, Auto-Numbered PDF Certificate Studio, Unified School Calendar, Idempotent Smart Reminders, Notification Preferences, Activity History, and Secure School Backup Export.
+
+## Production Hardening & Database Migration (v2.0.1)
+
+Apply `supabase/migrations/20261209_production_hardening.sql` in your Supabase SQL Editor to enable Postgres-level atomic RPCs and constraints (`next_certificate_number`, `enroll_applicant_atomic`, `rollover_execute_atomic`, `inventory_adjust_stock_atomic`, `import_parents_atomic`, `assessment_scores.is_published`, and `school_sequences`). All code paths also include guarded optimistic-concurrency and compensating-rollback fallbacks.
+
+- `CRON_SECRET` — Secret bearer token used by Vercel Cron (`vercel.json` -> `/api/cron?job=smart_reminders`, daily at 07:00 UTC) to run automated idempotent smart reminders.
+
+Run syntax and automated tests locally:
+
+```bash
+npm run check
+npm test
+```

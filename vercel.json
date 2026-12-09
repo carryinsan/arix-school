@@ -1,4 +1,10 @@
 {
+  "crons": [
+    {
+      "path": "/api/cron?job=smart_reminders",
+      "schedule": "0 7 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",

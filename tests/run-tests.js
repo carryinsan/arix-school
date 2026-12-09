@@ -1,0 +1,940 @@
+'use strict';
+
+/**
+ * Comprehensive automated test suite for ArixSchool 2.0 production hardening fixes.
+ * Tests all 5 Critical Issues + 9 Operational Bugs end-to-end with zero external dependencies.
+ */
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const Module = require('node:module');
+
+// Allow running the automated test suite offline even when node_modules is not installed
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === '@supabase/supabase-js') {
+    try {
+      return origLoad.apply(this, arguments);
+    } catch {
+      return {
+        createClient() {
+          throw new Error('Supabase network client should not be called directly in unit tests');
+        }
+      };
+    }
+  }
+  return origLoad.apply(this, arguments);
+};
+
+// Configure test secrets before importing app modules
+process.env.SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789';
+process.env.PASSWORD_PEPPER = 'test-password-pepper-0123456789abcdef0123456789';
+process.env.SUPABASE_URL = 'https://example.supabase.co';
+process.env.SUPABASE_SECRET_KEY = 'test-service-role-key-0123456789abcdef';
+process.env.CRON_SECRET = 'test-cron-secret-0123456789abcdef';
+
+const v2Internals = require('../api/v2')._internals;
+const { assertCronAuthorized } = require('../api/cron');
+const { runSmartRemindersForSchool } = require('../lib/reminders');
+const { insertBatchDetailed, shouldDeliverNotification } = require('../lib/notifications');
+const { parseXlsxBase64 } = require('../lib/xlsx');
+
+// ============================================================================
+// Realistic In-Memory Supabase Mock (supports select, insert, update, upsert,
+// delete, eq, neq, in, is, lt, lte, gt, gte, ilike, or, order, limit, range,
+// single, maybeSingle, plus fault injection & optimistic-version conflict hooks)
+// ============================================================================
+function createMockDb(initialTables = {}) {
+  const tables = {};
+  const tableNames = [
+    'schools', 'school_classes', 'school_subjects', 'school_users', 'student_profiles',
+    'teacher_class_assignments', 'teacher_edit_permissions', 'parent_student_links',
+    'assessments', 'assessment_scores', 'attendance', 'period_attendance',
+    'student_remarks', 'fee_invoices', 'fee_payments', 'library_books', 'library_loans',
+    'school_module_records', 'user_notifications', 'audit_events', 'school_sessions'
+  ];
+  for (const t of tableNames) tables[t] = [];
+  for (const [t, rows] of Object.entries(initialTables)) {
+    tables[t] = rows.map(r => structuredClone(r));
+  }
+
+  const hooks = {
+    beforeInsert: null,
+    beforeUpdate: null,
+    beforeUpsert: null
+  };
+
+  function matchFilters(row, filters) {
+    for (const f of filters) {
+      const val = row[f.col];
+      if (f.op === 'eq' && val !== f.val) return false;
+      if (f.op === 'neq' && val === f.val) return false;
+      if (f.op === 'in' && !f.val.includes(val)) return false;
+      if (f.op === 'is' && val !== f.val) return false;
+      if (f.op === 'not_is' && val === f.val) return false;
+      if (f.op === 'lt' && !(val < f.val)) return false;
+      if (f.op === 'lte' && !(val <= f.val)) return false;
+      if (f.op === 'gt' && !(val > f.val)) return false;
+      if (f.op === 'gte' && !(val >= f.val)) return false;
+      if (f.op === 'ilike') {
+        const pat = String(f.val).replace(/%/g, '').toLowerCase();
+        if (!String(val || '').toLowerCase().includes(pat)) return false;
+      }
+    }
+    return true;
+  }
+
+  function buildQuery(tableName) {
+    if (!tables[tableName]) tables[tableName] = [];
+    const state = {
+      op: 'select',
+      payload: null,
+      upsertOpts: null,
+      filters: [],
+      orderBy: [],
+      limitVal: null,
+      rangeFrom: null,
+      rangeTo: null,
+      wantSingle: false,
+      wantMaybeSingle: false,
+      returnRows: false
+    };
+
+    const q = {
+      select() { state.returnRows = true; return q; },
+      insert(rows) { state.op = 'insert'; state.payload = Array.isArray(rows) ? rows : [rows]; return q; },
+      update(patch) { state.op = 'update'; state.payload = patch; return q; },
+      upsert(rows, opts) { state.op = 'upsert'; state.payload = Array.isArray(rows) ? rows : [rows]; state.upsertOpts = opts || {}; return q; },
+      delete() { state.op = 'delete'; return q; },
+      eq(col, val) { state.filters.push({ op: 'eq', col, val }); return q; },
+      neq(col, val) { state.filters.push({ op: 'neq', col, val }); return q; },
+      in(col, val) { state.filters.push({ op: 'in', col, val: val || [] }); return q; },
+      is(col, val) { state.filters.push({ op: 'is', col, val }); return q; },
+      not(col, op2, val) { if (op2 === 'is') state.filters.push({ op: 'not_is', col, val }); return q; },
+      lt(col, val) { state.filters.push({ op: 'lt', col, val }); return q; },
+      lte(col, val) { state.filters.push({ op: 'lte', col, val }); return q; },
+      gt(col, val) { state.filters.push({ op: 'gt', col, val }); return q; },
+      gte(col, val) { state.filters.push({ op: 'gte', col, val }); return q; },
+      ilike(col, val) { state.filters.push({ op: 'ilike', col, val }); return q; },
+      or() { return q; },
+      order(col, opts) { state.orderBy.push({ col, asc: opts?.ascending !== false }); return q; },
+      limit(n) { state.limitVal = n; return q; },
+      range(from, to) { state.rangeFrom = from; state.rangeTo = to; return q; },
+      single() { state.wantSingle = true; return q; },
+      maybeSingle() { state.wantMaybeSingle = true; return q; },
+      then(resolve, reject) {
+        return exec().then(resolve, reject);
+      }
+    };
+
+    async function exec() {
+      const store = tables[tableName];
+      if (state.op === 'insert') {
+        if (hooks.beforeInsert) {
+          const err = await hooks.beforeInsert(tableName, state.payload, tables);
+          if (err) return { data: null, error: err };
+        }
+        const inserted = [];
+        for (const r of state.payload) {
+          const copy = structuredClone(r);
+          if (!copy.id && tableName !== 'student_profiles') copy.id = crypto.randomUUID();
+          if (copy.id && store.some(existing => existing.id === copy.id)) {
+            return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+          }
+          if (tableName === 'school_module_records' && copy.version === undefined) copy.version = 1;
+          if (!copy.created_at) copy.created_at = new Date().toISOString();
+          store.push(copy);
+          inserted.push(structuredClone(copy));
+        }
+        if (state.wantSingle) return { data: inserted[0] || null, error: null };
+        if (state.wantMaybeSingle) return { data: inserted[0] || null, error: null };
+        return { data: inserted, error: null };
+      }
+
+      if (state.op === 'upsert') {
+        if (hooks.beforeUpsert) {
+          const err = await hooks.beforeUpsert(tableName, state.payload, tables);
+          if (err) return { data: null, error: err };
+        }
+        const conflictCols = String(state.upsertOpts?.onConflict || 'id').split(',').map(s => s.trim());
+        const out = [];
+        for (const r of state.payload) {
+          const copy = structuredClone(r);
+          const idx = store.findIndex(existing => conflictCols.every(c => existing[c] === copy[c]));
+          if (idx >= 0) {
+            store[idx] = { ...store[idx], ...copy };
+            out.push(structuredClone(store[idx]));
+          } else {
+            if (!copy.id && tableName !== 'student_profiles') copy.id = crypto.randomUUID();
+            if (!copy.created_at) copy.created_at = new Date().toISOString();
+            store.push(copy);
+            out.push(structuredClone(copy));
+          }
+        }
+        return { data: out, error: null };
+      }
+
+      if (state.op === 'update') {
+        if (hooks.beforeUpdate) {
+          const err = await hooks.beforeUpdate(tableName, state.payload, state.filters, tables);
+          if (err) return { data: null, error: err };
+        }
+        const updated = [];
+        for (let i = 0; i < store.length; i++) {
+          if (matchFilters(store[i], state.filters)) {
+            store[i] = { ...store[i], ...structuredClone(state.payload) };
+            updated.push(structuredClone(store[i]));
+          }
+        }
+        if (state.wantSingle) return { data: updated[0] || null, error: updated.length ? null : { message: 'Not found' } };
+        if (state.wantMaybeSingle) return { data: updated[0] || null, error: null };
+        return { data: updated, error: null };
+      }
+
+      if (state.op === 'delete') {
+        const kept = [];
+        const removed = [];
+        for (const r of store) {
+          if (matchFilters(r, state.filters)) removed.push(r);
+          else kept.push(r);
+        }
+        tables[tableName] = kept;
+        return { data: removed, error: null };
+      }
+
+      // SELECT
+      let rows = store.filter(r => matchFilters(r, state.filters)).map(r => structuredClone(r));
+      for (const o of state.orderBy) {
+        rows.sort((a, b) => {
+          const av = a[o.col] ?? '';
+          const bv = b[o.col] ?? '';
+          return o.asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
+        });
+      }
+      if (state.rangeFrom !== null && state.rangeTo !== null) {
+        rows = rows.slice(state.rangeFrom, state.rangeTo + 1);
+      } else if (state.limitVal !== null) {
+        rows = rows.slice(0, state.limitVal);
+      }
+      if (state.wantSingle) {
+        if (!rows.length) return { data: null, error: { code: 'PGRST116', message: 'No rows' } };
+        return { data: rows[0], error: null };
+      }
+      if (state.wantMaybeSingle) {
+        return { data: rows[0] || null, error: null };
+      }
+      return { data: rows, error: null };
+    }
+
+    return q;
+  }
+
+  return {
+    tables,
+    hooks,
+    from: buildQuery,
+    async rpc() {
+      // Simulate RPC not yet provisioned so we thoroughly test the JS fallback paths too
+      return { data: null, error: { code: '42883', message: 'function does not exist' } };
+    }
+  };
+}
+
+// Helper to build a real minimal .xlsx ZIP buffer in memory (for Bug 7 test)
+function buildTestXlsxBuffer(sheetRows) {
+  function crc32(buf) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      crc ^= buf[i];
+      for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  const sharedStrings = [];
+  const ssMap = new Map();
+  function ssIndex(str) {
+    if (!ssMap.has(str)) {
+      ssMap.set(str, sharedStrings.length);
+      sharedStrings.push(str);
+    }
+    return ssMap.get(str);
+  }
+
+  const colLetter = (i) => String.fromCharCode(65 + i);
+  const xmlRows = sheetRows.map((row, rIdx) => {
+    const cells = row.map((cell, cIdx) => {
+      const ref = `${colLetter(cIdx)}${rIdx + 1}`;
+      if (cell && typeof cell === 'object' && cell.excelDate) {
+        return `<c r="${ref}" s="1"><v>${cell.excelDate}</v></c>`;
+      }
+      if (typeof cell === 'number') {
+        return `<c r="${ref}"><v>${cell}</v></c>`;
+      }
+      const idx = ssIndex(String(cell));
+      return `<c r="${ref}" t="s"><v>${idx}</v></c>`;
+    }).join('');
+    return `<row r="${rIdx + 1}">${cells}</row>`;
+  }).join('');
+
+  const files = [
+    {
+      name: 'xl/workbook.xml',
+      content: '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="StudentsSheet" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      content: '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+    },
+    {
+      name: 'xl/styles.xml',
+      content: '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>'
+    },
+    {
+      name: 'xl/sharedStrings.xml',
+      content: `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedStrings.length}" uniqueCount="${sharedStrings.length}">${sharedStrings.map(s => `<si><t>${s}</t></si>`).join('')}</sst>`
+    },
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      content: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${xmlRows}</sheetData></worksheet>`
+    }
+  ];
+
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBuf = Buffer.from(f.name, 'utf8');
+    const rawBuf = Buffer.from(f.content, 'utf8');
+    const compBuf = zlib.deflateRawSync(rawBuf);
+    const crc = crc32(rawBuf);
+
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(8, 8); // deflate
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(compBuf.length, 18);
+    lh.writeUInt32LE(rawBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lh, nameBuf, compBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(compBuf.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    centralParts.push(cd, nameBuf);
+
+    offset += lh.length + nameBuf.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+// Fixed UUIDs for deterministic testing
+const SCHOOL_ID = '11111111-1111-4111-8111-111111111111';
+const CLASS_10A = '22222222-2222-4222-8222-222222222221';
+const CLASS_10B = '22222222-2222-4222-8222-222222222222';
+const SUBJ_MATH = '33333333-3333-4333-8333-333333333331';
+const SUBJ_SCI = '33333333-3333-4333-8333-333333333332';
+const ASS_MATH = '44444444-4444-4444-8444-444444444441';
+const ASS_SCI = '44444444-4444-4444-8444-444444444442';
+const PRINCIPAL_ID = '55555555-5555-4555-8555-555555555551';
+const TEACHER_A_ID = '55555555-5555-4555-8555-555555555552';
+const TEACHER_B_ID = '55555555-5555-4555-8555-555555555553';
+const STUDENT_1_ID = '55555555-5555-4555-8555-555555555554';
+const PARENT_1_ID = '55555555-5555-4555-8555-555555555555';
+const ADMISSION_ID = '66666666-6666-4666-8666-666666666661';
+const INV_ITEM_ID = '77777777-7777-4777-8777-777777777771';
+
+const PRINCIPAL = { id: PRINCIPAL_ID, school_id: SCHOOL_ID, role: 'principal', full_name: 'Dr. Principal' };
+const TEACHER_A = { id: TEACHER_A_ID, school_id: SCHOOL_ID, role: 'teacher', full_name: 'Ms. Math' };
+const STUDENT_1 = { id: STUDENT_1_ID, school_id: SCHOOL_ID, role: 'student', full_name: 'Aarav Patel' };
+const PARENT_1 = { id: PARENT_1_ID, school_id: SCHOOL_ID, role: 'parent', full_name: 'Mr. Patel' };
+
+function seedBaseDb() {
+  return createMockDb({
+    schools: [{ id: SCHOOL_ID, name: 'Arix Test Academy', school_code: 'ARX01', created_at: '2026-01-01T00:00:00Z' }],
+    school_classes: [
+      { id: CLASS_10A, school_id: SCHOOL_ID, name: 'Grade 10', section: 'A' },
+      { id: CLASS_10B, school_id: SCHOOL_ID, name: 'Grade 10', section: 'B' }
+    ],
+    school_subjects: [
+      { id: SUBJ_MATH, school_id: SCHOOL_ID, class_id: CLASS_10A, name: 'Mathematics', teacher_id: TEACHER_A_ID },
+      { id: SUBJ_SCI, school_id: SCHOOL_ID, class_id: CLASS_10A, name: 'Science', teacher_id: TEACHER_B_ID }
+    ],
+    school_users: [
+      { id: PRINCIPAL_ID, school_id: SCHOOL_ID, role: 'principal', login_id: 'ARX-PRI-001', full_name: 'Dr. Principal', active: true },
+      { id: TEACHER_A_ID, school_id: SCHOOL_ID, role: 'teacher', login_id: 'ARX-TCH-001', full_name: 'Ms. Math', active: true },
+      { id: TEACHER_B_ID, school_id: SCHOOL_ID, role: 'teacher', login_id: 'ARX-TCH-002', full_name: 'Mr. Science', active: true },
+      { id: STUDENT_1_ID, school_id: SCHOOL_ID, role: 'student', login_id: 'ARX-STU-001', full_name: 'Aarav Patel', active: true },
+      { id: PARENT_1_ID, school_id: SCHOOL_ID, role: 'parent', login_id: 'ARX-PAR-001', full_name: 'Mr. Patel', active: true }
+    ],
+    student_profiles: [
+      { user_id: STUDENT_1_ID, school_id: SCHOOL_ID, class_id: CLASS_10A, roll_no: '1', house: 'Blue' }
+    ],
+    teacher_class_assignments: [
+      { id: crypto.randomUUID(), school_id: SCHOOL_ID, teacher_id: TEACHER_A_ID, class_id: CLASS_10A }
+    ],
+    parent_student_links: [
+      { id: crypto.randomUUID(), school_id: SCHOOL_ID, parent_id: PARENT_1_ID, student_id: STUDENT_1_ID }
+    ],
+    assessments: [
+      { id: ASS_MATH, school_id: SCHOOL_ID, class_id: CLASS_10A, subject_id: SUBJ_MATH, name: 'Math Midterm', total_marks: 100, assessment_date: '2026-12-01', assessment_type: 'exam' },
+      { id: ASS_SCI, school_id: SCHOOL_ID, class_id: CLASS_10A, subject_id: SUBJ_SCI, name: 'Science Midterm', total_marks: 100, assessment_date: '2026-12-02', assessment_type: 'exam' }
+    ],
+    assessment_scores: [],
+    attendance: [
+      { id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A, student_id: STUDENT_1_ID, attendance_date: '2026-12-08', status: 'present', remarks: '' }
+    ],
+    fee_invoices: [
+      { id: '88888888-8888-4888-8888-888888888881', school_id: SCHOOL_ID, student_id: STUDENT_1_ID, invoice_no: 'ARX-FEE-001', academic_year: '2026-27', fee_head: 'Tuition', amount: 5000, discount_amount: 0, due_date: new Date().toISOString().slice(0, 10), status: 'unpaid' }
+    ],
+    fee_payments: [
+      { id: '88888888-8888-4888-8888-888888888882', school_id: SCHOOL_ID, invoice_id: '88888888-8888-4888-8888-888888888881', amount: 1000, method: 'upi', status: 'confirmed' }
+    ],
+    library_books: [
+      { id: '99999999-9999-4999-8999-999999999991', school_id: SCHOOL_ID, title: 'Physics 101', total_copies: 5, available_copies: 4, status: 'active' }
+    ],
+    library_loans: [
+      { id: '99999999-9999-4999-8999-999999999992', school_id: SCHOOL_ID, book_id: '99999999-9999-4999-8999-999999999991', student_id: STUDENT_1_ID, due_date: '2020-01-01', returned_at: null }
+    ],
+    school_module_records: [
+      {
+        id: ADMISSION_ID, school_id: SCHOOL_ID, module_key: 'admissions', title: 'Riya Sharma',
+        data: { applicant_name: 'Riya Sharma', parent_name: 'Mrs. Sharma', email: 'sharma@example.com', phone: '9876543210', grade_applying: 'Grade 10', academic_year: '2026-27', status: 'accepted' },
+        status: 'accepted', version: 1, created_by: PRINCIPAL_ID, updated_by: PRINCIPAL_ID
+      },
+      {
+        id: INV_ITEM_ID, school_id: SCHOOL_ID, module_key: 'inventory', title: 'Lab Microscopes',
+        data: { category: 'Science', quantity: 5, location: 'Lab 1' },
+        status: 'active', version: 1, created_by: PRINCIPAL_ID, updated_by: PRINCIPAL_ID
+      }
+    ]
+  });
+}
+
+const tests = [];
+function test(name, fn) { tests.push({ name, fn }); }
+
+// ============================================================================
+// TEST 1: Critical Issue 1 — Gradebook Subject Permissions (Read & Save)
+// ============================================================================
+test('1. Gradebook validates teacher-to-class-to-subject on read, save, and marks import', async () => {
+  const db = seedBaseDb();
+  // Seed a published Science score
+  db.tables.assessment_scores.push({
+    id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A,
+    assessment_id: ASS_SCI, student_id: STUDENT_1_ID, obtained_marks: 88, is_published: true
+  });
+
+  // Teacher A (Math only) loads gradebook for Class 10A -> must NOT see Science assessment or score!
+  const gb = await v2Internals.gradebookLoad(db, TEACHER_A, { classId: CLASS_10A });
+  assert.equal(gb.assessments.length, 1);
+  assert.equal(gb.assessments[0].id, ASS_MATH);
+  assert.equal(gb.scores[`${STUDENT_1_ID}:${ASS_SCI}`], undefined);
+
+  // Teacher A attempts to save marks for Science -> must be rejected with 403!
+  await assert.rejects(
+    () => v2Internals.gradebookSave(db, TEACHER_A, {
+      classId: CLASS_10A,
+      entries: [{ studentId: STUDENT_1_ID, assessmentId: ASS_SCI, marks: 99 }],
+      finalize: true
+    }),
+    (err) => err.status === 403
+  );
+
+  // Teacher A attempts to import marks for Science -> validation must flag error!
+  const impVal = await v2Internals.importValidateAndCommit(db, TEACHER_A, {
+    importType: 'marks',
+    rows: [{ student_login_id: 'ARX-STU-001', assessment_title: 'Science Midterm', marks: 95 }]
+  }, false);
+  assert.equal(impVal.errorCount, 1);
+  assert.equal(impVal.validCount, 0);
+
+  // Teacher A saves marks for Math -> succeeds!
+  const okSave = await v2Internals.gradebookSave(db, TEACHER_A, {
+    classId: CLASS_10A,
+    entries: [{ studentId: STUDENT_1_ID, assessmentId: ASS_MATH, marks: 92 }],
+    finalize: true
+  });
+  assert.equal(okSave.ok, true);
+  assert.equal(okSave.saved, 1);
+});
+
+// ============================================================================
+// TEST 2: Critical Issue 2 — Draft Marks Hidden From Students & Parents
+// ============================================================================
+test('2. Draft marks stay unpublished & hidden from students/parents until finalised', async () => {
+  const db = seedBaseDb();
+
+  // Save Draft (finalize: false)
+  const draftRes = await v2Internals.gradebookSave(db, TEACHER_A, {
+    classId: CLASS_10A,
+    entries: [{ studentId: STUDENT_1_ID, assessmentId: ASS_MATH, marks: 77 }],
+    finalize: false
+  });
+  assert.equal(draftRes.mode, 'draft');
+  assert.equal(draftRes.published, false);
+  assert.equal(db.tables.assessment_scores.length, 0, 'Draft must NEVER be written to assessment_scores');
+
+  // Student & Parent dashboards + 360 profile must see ZERO marks
+  const stuDash = await v2Internals.todayDashboard(db, STUDENT_1);
+  assert.equal(stuDash.children[0].latestMarks.length, 0);
+  const parDash = await v2Internals.todayDashboard(db, PARENT_1);
+  assert.equal(parDash.children[0].latestMarks.length, 0);
+  const p360 = await v2Internals.studentProfile360(db, STUDENT_1, { studentId: STUDENT_1_ID });
+  assert.equal(p360.results.length, 0);
+
+  // Teacher sees draft in gradebookLoad
+  const gbDraft = await v2Internals.gradebookLoad(db, TEACHER_A, { classId: CLASS_10A });
+  assert.equal(gbDraft.draftCount, 1);
+  assert.equal(gbDraft.draftScores[`${STUDENT_1_ID}:${ASS_MATH}`], 77);
+
+  // Even if an assessment_scores row has is_published: false, student/parent still must not see it
+  db.tables.assessment_scores.push({
+    id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A,
+    assessment_id: ASS_SCI, student_id: STUDENT_1_ID, obtained_marks: 55, is_published: false
+  });
+  const p360Unpub = await v2Internals.studentProfile360(db, PARENT_1, { studentId: STUDENT_1_ID });
+  assert.equal(p360Unpub.results.length, 0);
+
+  // Now Finalise existing draft (empty entries + finalize: true)
+  const pubRes = await v2Internals.gradebookSave(db, TEACHER_A, {
+    classId: CLASS_10A,
+    entries: [],
+    finalize: true
+  });
+  assert.equal(pubRes.published, true);
+  assert.equal(pubRes.saved, 1);
+
+  // Now student sees the published Math score (and still NOT the unpublished Science score!)
+  const p360Pub = await v2Internals.studentProfile360(db, STUDENT_1, { studentId: STUDENT_1_ID });
+  assert.equal(p360Pub.results.length, 1);
+  assert.equal(p360Pub.results[0].marks, 77);
+});
+
+// ============================================================================
+// TEST 3: Critical Issue 3 — Server-Side Calendar Audience & Role Visibility
+// ============================================================================
+test('3. Calendar enforces audience and role visibility on the server', async () => {
+  const db = seedBaseDb();
+  const month = new Date().toISOString().slice(0, 7);
+  const eventDate = `${month}-15`;
+  db.tables.school_module_records.push(
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: 'School Assembly', status: 'active', data: { event_date: eventDate, event_type: 'event', audience: 'whole_school' } },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: 'Staff Confidential Review', status: 'active', data: { event_date: eventDate, event_type: 'meeting', audience: 'staff' } },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: 'Teachers Exam Moderation', status: 'active', data: { event_date: eventDate, event_type: 'meeting', audience: 'teachers' } },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: 'PTA Parents Meet', status: 'active', data: { event_date: eventDate, event_type: 'meeting', audience: 'parents' } },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: '10A Field Trip', status: 'active', class_id: CLASS_10A, data: { event_date: eventDate, event_type: 'event', audience: 'class' } },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'calendar', title: '10B Field Trip', status: 'active', class_id: CLASS_10B, data: { event_date: eventDate, event_type: 'event', audience: 'class' } }
+  );
+
+  const stuCal = await v2Internals.unifiedCalendar(db, STUDENT_1, { month });
+  const stuTitles = stuCal.items.map(i => i.title);
+  assert.ok(stuTitles.includes('School Assembly'));
+  assert.ok(stuTitles.includes('10A Field Trip'));
+  assert.ok(!stuTitles.includes('Staff Confidential Review'));
+  assert.ok(!stuTitles.includes('Teachers Exam Moderation'));
+  assert.ok(!stuTitles.includes('PTA Parents Meet'));
+  assert.ok(!stuTitles.includes('10B Field Trip'));
+
+  const parCal = await v2Internals.unifiedCalendar(db, PARENT_1, { month });
+  const parTitles = parCal.items.map(i => i.title);
+  assert.ok(parTitles.includes('School Assembly'));
+  assert.ok(parTitles.includes('PTA Parents Meet'));
+  assert.ok(parTitles.includes('10A Field Trip'));
+  assert.ok(!parTitles.includes('Staff Confidential Review'));
+  assert.ok(!parTitles.includes('Teachers Exam Moderation'));
+
+  const priCal = await v2Internals.unifiedCalendar(db, PRINCIPAL, { month });
+  const priTitles = priCal.items.map(i => i.title);
+  assert.ok(priTitles.includes('Staff Confidential Review'));
+  assert.ok(priTitles.includes('Teachers Exam Moderation'));
+});
+
+// ============================================================================
+// TEST 4: Critical Issue 4 — Complete Backup Export, Verify & Full Restore
+// ============================================================================
+test('4. Backup exports all operational datasets with checksum and restores cleanly', async () => {
+  const db = seedBaseDb();
+  db.tables.assessment_scores.push({
+    id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A,
+    assessment_id: ASS_MATH, student_id: STUDENT_1_ID, obtained_marks: 91, is_published: true
+  });
+
+  const backup = await v2Internals.exportSchoolBackup(db, PRINCIPAL);
+  assert.equal(backup.schemaVersion, 'arixschool-2.1');
+  assert.ok(backup.checksum && backup.checksum.length === 64);
+  assert.equal(backup.attendance.length, 1);
+  assert.equal(backup.assessmentScores.length, 1);
+  assert.equal(backup.feePayments.length, 1);
+  assert.equal(backup.libraryLoans.length, 1);
+  assert.equal(backup.parentLinks.length, 1);
+  assert.equal(backup.teacherAssignments.length, 1);
+  assert.ok(backup.users.every(u => !u.password_hash && !u.password_salt));
+
+  // Verify passes on intact backup
+  const vrOk = await v2Internals.verifySchoolBackup(db, PRINCIPAL, { backup });
+  assert.equal(vrOk.valid, true);
+
+  // Verify fails on tampered backup
+  const tampered = structuredClone(backup);
+  tampered.assessmentScores[0].obtained_marks = 100;
+  const vrBad = await v2Internals.verifySchoolBackup(db, PRINCIPAL, { backup: tampered });
+  assert.equal(vrBad.valid, false);
+  assert.ok(vrBad.issues.some(i => i.includes('checksum')));
+
+  // Simulate disaster: wipe operational tables, then restore!
+  db.tables.attendance = [];
+  db.tables.assessment_scores = [];
+  db.tables.fee_payments = [];
+  db.tables.library_loans = [];
+
+  const dry = await v2Internals.restoreSchoolBackup(db, PRINCIPAL, { backup, dryRun: true });
+  assert.equal(dry.dryRun, true);
+  assert.equal(db.tables.attendance.length, 0);
+
+  const restored = await v2Internals.restoreSchoolBackup(db, PRINCIPAL, { backup, confirmRestore: true });
+  assert.equal(restored.restored, true);
+  assert.equal(db.tables.attendance.length, 1);
+  assert.equal(db.tables.assessment_scores.length, 1);
+  assert.equal(db.tables.assessment_scores[0].obtained_marks, 91);
+  assert.equal(db.tables.fee_payments.length, 1);
+  assert.equal(db.tables.library_loans.length, 1);
+});
+
+// ============================================================================
+// TEST 5: Critical Issue 5 — Admission Conversion Atomicity & Duplicate Guard
+// ============================================================================
+test('5. Admission conversion rolls back on mid-flow error and blocks duplicate enrolment', async () => {
+  const db = seedBaseDb();
+  const initialUsersCount = db.tables.school_users.length;
+  const initialProfilesCount = db.tables.student_profiles.length;
+
+  // Inject failure on parent_student_links insert -> entire conversion must roll back!
+  db.hooks.beforeInsert = async (table) => {
+    if (table === 'parent_student_links') return { code: '23503', message: 'simulated link failure' };
+    return null;
+  };
+  await assert.rejects(() => v2Internals.enrollApplicant(db, PRINCIPAL, {
+    admissionId: ADMISSION_ID, classId: CLASS_10A, rollNo: '25', createParent: true
+  }));
+  assert.equal(db.tables.school_users.length, initialUsersCount, 'Orphan student/parent user was not rolled back');
+  assert.equal(db.tables.student_profiles.length, initialProfilesCount, 'Orphan student profile was not rolled back');
+  assert.equal(db.tables.school_module_records.find(r => r.id === ADMISSION_ID).status, 'accepted');
+
+  // Remove fault -> conversion succeeds cleanly
+  db.hooks.beforeInsert = null;
+  const res = await v2Internals.enrollApplicant(db, PRINCIPAL, {
+    admissionId: ADMISSION_ID, classId: CLASS_10A, rollNo: '25', createParent: true
+  });
+  assert.equal(res.ok, true);
+  assert.ok(res.student.id);
+  assert.ok(res.parent.loginId);
+
+  // Repeat conversion -> blocked with 409
+  await assert.rejects(
+    () => v2Internals.enrollApplicant(db, PRINCIPAL, {
+      admissionId: ADMISSION_ID, classId: CLASS_10A, rollNo: '26', createParent: false
+    }),
+    (err) => err.status === 409
+  );
+});
+
+// ============================================================================
+// TEST 6: Bug 6 — Import Operations Atomicity (No Partial/Orphan Imports)
+// ============================================================================
+test('6. Import operations roll back completely on failure (zero orphaned records)', async () => {
+  const db = seedBaseDb();
+  const beforeUsers = db.tables.school_users.length;
+
+  // Fail student_profiles insert -> all newly inserted school_users must be rolled back!
+  db.hooks.beforeInsert = async (table) => {
+    if (table === 'student_profiles') return { code: '23505', message: 'duplicate roll' };
+    return null;
+  };
+  await assert.rejects(
+    () => v2Internals.importValidateAndCommit(db, PRINCIPAL, {
+      importType: 'students',
+      classId: CLASS_10A,
+      rows: [
+        { full_name: 'Student One', roll_no: '101' },
+        { full_name: 'Student Two', roll_no: '102' }
+      ]
+    }, true),
+    (err) => err.status === 409
+  );
+  assert.equal(db.tables.school_users.length, beforeUsers, 'Student import left orphaned user accounts');
+
+  // Fail parent_student_links insert -> all newly inserted parent accounts must be rolled back!
+  db.hooks.beforeInsert = async (table) => {
+    if (table === 'parent_student_links') return { message: 'link error' };
+    return null;
+  };
+  await assert.rejects(() => v2Internals.importValidateAndCommit(db, PRINCIPAL, {
+    importType: 'parents',
+    rows: [{ full_name: 'New Parent', student_login_id: 'ARX-STU-001', email: 'newparent@example.com' }]
+  }, true));
+  assert.equal(db.tables.school_users.length, beforeUsers, 'Parent import left orphaned parent accounts');
+});
+
+// ============================================================================
+// TEST 7: Bug 7 — Import Centre Real XLSX Parsing
+// ============================================================================
+test('7. Import Centre parses genuine .xlsx files including shared strings, numbers, and dates', async () => {
+  const xlsxBuf = buildTestXlsxBuffer([
+    ['full_name', 'roll_no', 'mobile', 'attendance_date'],
+    ['Kavya Joshi', 12, '9998887776', { excelDate: 46000 }] // 46000 -> 2025-12-09
+  ]);
+  const b64 = xlsxBuf.toString('base64');
+  const parsed = parseXlsxBase64(b64);
+  assert.equal(parsed.sheetName, 'StudentsSheet');
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].full_name, 'Kavya Joshi');
+  assert.equal(parsed.rows[0].roll_no, '12');
+  assert.equal(parsed.rows[0].attendance_date, '2025-12-09');
+
+  // End-to-end via import_parse_xlsx & import_validate
+  const apiParsed = await v2Internals.importParseXlsx(PRINCIPAL, { fileBase64: b64 });
+  assert.equal(apiParsed.count, 1);
+  const db = seedBaseDb();
+  const val = await v2Internals.importValidateAndCommit(db, PRINCIPAL, {
+    importType: 'students', classId: CLASS_10A, xlsxBase64: b64
+  }, false);
+  assert.equal(val.validCount, 1);
+  assert.equal(val.errorCount, 0);
+});
+
+// ============================================================================
+// TEST 8 & 9: Bugs 8 & 9 — Inventory Rejects Negative Stock & Detects Conflicts
+// ============================================================================
+test('8 & 9. Inventory rejects negative stock and detects concurrent update conflicts', async () => {
+  const db = seedBaseDb();
+
+  // Bug 8: Attempt to issue 8 when quantity is 5 -> MUST reject with 400 (NOT clamp to 0!)
+  await assert.rejects(
+    () => v2Internals.inventoryAdjustStock(db, PRINCIPAL, {
+      itemId: INV_ITEM_ID, movementType: 'issued', quantity: 8
+    }),
+    (err) => err.status === 400 && /insufficient stock/i.test(err.message)
+  );
+  assert.equal(db.tables.school_module_records.find(r => r.id === INV_ITEM_ID).data.quantity, 5);
+  assert.equal(db.tables.school_module_records.filter(r => r.module_key === 'inventory_movements').length, 0);
+
+  // Bug 9: Simulate concurrent version bump between read and update -> MUST fail with 409 and write 0 movements!
+  db.hooks.beforeUpdate = async (table, _patch, filters, tables) => {
+    if (table === 'school_module_records' && filters.some(f => f.col === 'id' && f.val === INV_ITEM_ID)) {
+      const rec = tables.school_module_records.find(r => r.id === INV_ITEM_ID);
+      rec.version += 1; // concurrent update bumped version!
+    }
+    return null;
+  };
+  await assert.rejects(
+    () => v2Internals.inventoryAdjustStock(db, PRINCIPAL, {
+      itemId: INV_ITEM_ID, movementType: 'issued', quantity: 2
+    }),
+    (err) => err.status === 409
+  );
+  assert.equal(db.tables.school_module_records.filter(r => r.module_key === 'inventory_movements').length, 0);
+
+  // Clean update succeeds
+  db.hooks.beforeUpdate = null;
+  const ok = await v2Internals.inventoryAdjustStock(db, PRINCIPAL, {
+    itemId: INV_ITEM_ID, movementType: 'issued', quantity: 2
+  });
+  assert.equal(ok.newQuantity, 3);
+  assert.equal(db.tables.school_module_records.filter(r => r.module_key === 'inventory_movements').length, 1);
+});
+
+// ============================================================================
+// TEST 10: Bug 10 — Atomic Certificate Numbering Under Concurrency
+// ============================================================================
+test('10. Certificate numbering is atomic and produces zero duplicates concurrently', async () => {
+  const db = seedBaseDb();
+  const results = await Promise.all([
+    v2Internals.certificateNextNumber(db, PRINCIPAL, {}),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, {}),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, {}),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, {}),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, {})
+  ]);
+  const numbers = results.map(r => r.certificateNumber);
+  assert.equal(new Set(numbers).size, 5, `Expected 5 unique certificate numbers, got: ${numbers.join(', ')}`);
+});
+
+// ============================================================================
+// TEST 11: Bug 11 — Transactional Rollover & Full Rollback on Failure
+// ============================================================================
+test('11. Rollover rolls back student promotion and academic year if timetable copy fails', async () => {
+  const db = seedBaseDb();
+  db.tables.school_module_records.push({
+    id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'timetable', title: 'Mon P1',
+    class_id: CLASS_10A, status: 'active', data: { subject: 'Math' }
+  });
+
+  db.hooks.beforeInsert = async (table, payload) => {
+    if (table === 'school_module_records' && payload[0]?.module_key === 'timetable') {
+      return { message: 'simulated timetable copy error' };
+    }
+    return null;
+  };
+
+  await assert.rejects(() => v2Internals.rolloverExecute(db, PRINCIPAL, {
+    fromClassId: CLASS_10A, toClassId: CLASS_10B, mode: 'promote',
+    studentIds: [STUDENT_1_ID], nextAcademicYear: '2027-28', copyTimetable: true
+  }));
+
+  // Student must be back in CLASS_10A and 2027-28 year must be rolled back!
+  assert.equal(db.tables.student_profiles.find(p => p.user_id === STUDENT_1_ID).class_id, CLASS_10A);
+  assert.equal(db.tables.school_module_records.filter(r => r.module_key === 'academic_years').length, 0);
+});
+
+// ============================================================================
+// TEST 12: Bug 12 — Notification Preferences Applied Across Delivery
+// ============================================================================
+test('12. Notification preference settings are enforced throughout delivery logic', async () => {
+  const db = seedBaseDb();
+  // Student disables routine_updates, keeps important_alerts
+  // Parent disables important_alerts and sets reminder_frequency = 'off'
+  db.tables.school_module_records.push(
+    {
+      id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'notification_preferences',
+      title: 'Prefs', status: 'active', created_by: STUDENT_1_ID,
+      data: { user_id: STUDENT_1_ID, important_alerts: true, routine_updates: false, digest_frequency: 'instant', reminder_frequency: 'important_only' }
+    },
+    {
+      id: crypto.randomUUID(), school_id: SCHOOL_ID, module_key: 'notification_preferences',
+      title: 'Prefs', status: 'active', created_by: PARENT_1_ID,
+      data: { user_id: PARENT_1_ID, important_alerts: false, routine_updates: true, digest_frequency: 'instant', reminder_frequency: 'off' }
+    }
+  );
+
+  const report = await insertBatchDetailed(db, [
+    { school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Routine Library', body: 'Book info', status: 'library', attendance_date: '2026-12-09', is_read: false },
+    { school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Important Attendance', body: 'Absent', status: 'attendance', attendance_date: '2026-12-09', is_read: false },
+    { school_id: SCHOOL_ID, user_id: PARENT_1_ID, title: 'Important Attendance', body: 'Absent', status: 'attendance', attendance_date: '2026-12-09', is_read: false }
+  ]);
+  assert.equal(report.delivered, 1);
+  assert.equal(report.skippedByPreference, 2);
+  assert.equal(db.tables.user_notifications.length, 1);
+  assert.equal(db.tables.user_notifications[0].user_id, STUDENT_1_ID);
+  assert.equal(db.tables.user_notifications[0].status, 'attendance');
+
+  assert.equal(shouldDeliverNotification({ reminder_frequency: 'off' }, { category: 'fees', isReminder: true }), false);
+  assert.equal(shouldDeliverNotification({ reminder_frequency: 'important_only' }, { category: 'library', isReminder: true }), false);
+  assert.equal(shouldDeliverNotification({ reminder_frequency: 'important_only' }, { category: 'fees', isReminder: true }), true);
+});
+
+// ============================================================================
+// TEST 13: Bug 13 — Automated Scheduled Smart Reminders (Vercel Cron + Idempotency)
+// ============================================================================
+test('13. Smart reminders support scheduled Vercel Cron auth and idempotent preference-aware runs', async () => {
+  const vercelCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8'));
+  assert.ok(Array.isArray(vercelCfg.crons) && vercelCfg.crons.some(c => c.path.includes('/api/cron')));
+
+  assert.throws(() => assertCronAuthorized({ headers: { authorization: 'Bearer wrong-secret' } }), err => err.status === 401);
+  assert.doesNotThrow(() => assertCronAuthorized({ headers: { authorization: `Bearer ${process.env.CRON_SECRET}` } }));
+
+  const db = seedBaseDb();
+  // First scheduled run delivers overdue library & due fee reminders to student + linked parent
+  const run1 = await runSmartRemindersForSchool(db, SCHOOL_ID, null);
+  assert.equal(run1.ok, true);
+  assert.ok(run1.sentCount >= 4, `Expected >=4 reminders (student+parent for library+fees), got ${run1.sentCount}`);
+
+  // Second run same day is strictly idempotent (0 duplicates)
+  const run2 = await runSmartRemindersForSchool(db, SCHOOL_ID, null);
+  assert.equal(run2.sentCount, 0);
+});
+
+// ============================================================================
+// TEST 14: Bug 14 — Teacher Notification Failures Are Never Swallowed
+// ============================================================================
+test('14. Attendance notification failures are surfaced in response and audited (never swallowed)', async () => {
+  const db = seedBaseDb();
+  db.hooks.beforeInsert = async (table) => {
+    if (table === 'user_notifications') return { code: '500', message: 'notification store offline' };
+    return null;
+  };
+
+  const res = await v2Internals.attendance2Save(db, TEACHER_A, {
+    classId: CLASS_10A,
+    date: new Date().toISOString().slice(0, 10),
+    rows: [{ studentId: STUDENT_1_ID, status: 'absent', remarks: 'Sick' }]
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.saved, 1);
+  assert.equal(res.notifications.ok, false);
+  assert.ok(res.notifications.failed > 0);
+  assert.ok(typeof res.warning === 'string' && res.warning.includes('failed to deliver'));
+  assert.ok(db.tables.audit_events.some(e => e.action === 'notification_delivery_failed'));
+});
+
+
+// ============================================================================
+// TEST 15: Visibility helpers & modules/backend load cleanly
+// ============================================================================
+test('15. Visibility helpers and modules/backend endpoints enforce publication & audience rules', async () => {
+  const vis = require('../lib/visibility');
+  // Calendar visibility checks across roles and audiences
+  assert.equal(vis.canRoleViewCalendarRecord(STUDENT_1, { school_id: SCHOOL_ID, data: { audience: 'staff' } }), false);
+  assert.equal(vis.canRoleViewCalendarRecord(PARENT_1, { school_id: SCHOOL_ID, data: { audience: 'teachers' } }), false);
+  assert.equal(vis.canRoleViewCalendarRecord(STUDENT_1, { school_id: SCHOOL_ID, data: { visibility: 'staff_only' } }), false);
+  assert.equal(vis.canRoleViewCalendarRecord(PARENT_1, { school_id: SCHOOL_ID, data: { restricted: true } }), false);
+  assert.equal(vis.canRoleViewCalendarRecord(PARENT_1, { school_id: SCHOOL_ID, data: { audience: 'parents' } }), true);
+  assert.equal(vis.canRoleViewCalendarRecord(STUDENT_1, { school_id: SCHOOL_ID, data: { audience: 'all' } }), true);
+  assert.equal(vis.canRoleViewCalendarRecord(PRINCIPAL, { school_id: SCHOOL_ID, data: { audience: 'staff' } }), true);
+
+  // Published score filtering
+  const mixed = [
+    { id: '1', obtained_marks: 88, is_published: true },
+    { id: '2', obtained_marks: 45, is_published: false },
+    { id: '3', obtained_marks: 70, status: 'draft' },
+    { id: '4', obtained_marks: 91 } // legacy row without explicit false/draft
+  ];
+  const pub = vis.filterPublishedScores(mixed);
+  assert.deepEqual(pub.map(r => r.id), ['1', '4']);
+
+  // Verify api/modules.js and api/backend.js require cleanly with zero syntax/load errors
+  assert.equal(typeof require('../api/modules'), 'function');
+  assert.equal(typeof require('../api/backend'), 'function');
+});
+
+// ============================================================================
+// Runner
+// ============================================================================
+(async () => {
+  let passed = 0;
+  let failed = 0;
+  for (const t of tests) {
+    try {
+      await t.fn();
+      console.log(`PASS  ${t.name}`);
+      passed++;
+    } catch (err) {
+      console.error(`FAIL  ${t.name}`);
+      console.error('     ', err.stack || err.message || err);
+      failed++;
+    }
+  }
+  console.log(`\nTest Summary: ${passed} passed, ${failed} failed (total ${tests.length})`);
+  if (failed > 0) process.exit(1);
+})();

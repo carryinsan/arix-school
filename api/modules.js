@@ -11,6 +11,7 @@ const {
   notifyForModuleRecord,
   safeText
 } = require('../lib/notifications');
+const { canRoleViewCalendarRecord } = require('../lib/visibility');
 
 const MODULE_SCHEMAS = {
   academic_years: { roles: ['principal'], fields: { year_name: S(2, 30, true), start_date: D(), end_date: D(), status: E(['planning', 'active', 'closed']) } },
@@ -242,8 +243,11 @@ function sanitizeRowForFamily(row) {
 
 async function assertModuleRowScope(db, user, row, write = false) {
   if (user.role === 'principal') return;
-  if (row.module_key === 'notification_preferences' && row.created_by !== user.id) {
-    fail(403, 'You may only access your own notification preferences.');
+  if (row.module_key === 'notification_preferences') {
+    if (row.created_by !== user.id && row.data?.user_id !== user.id) {
+      fail(403, 'You may only access your own notification preferences.');
+    }
+    return;
   }
   if (moduleKey === 'notification_preferences') {
     q = q.eq('created_by', user.id);
@@ -264,6 +268,12 @@ async function assertModuleRowScope(db, user, row, write = false) {
     }
     const ids = await linkedStudentIds(db, user);
     const classIds = await linkedClassIds(db, user, ids);
+    if (['calendar', 'announcements', 'holidays', 'events'].includes(row.module_key)) {
+      if (!canRoleViewCalendarRecord(user, row, { familyClassIds: classIds, linkedStudentIds: ids })) {
+        fail(403, 'This record is not available to your account.');
+      }
+      return;
+    }
     if (row.student_id && !ids.includes(row.student_id)) fail(403, 'This record is not linked to your family account.');
     if (row.class_id && !classIds.includes(row.class_id)) fail(403, 'This record is outside your linked classes.');
     if (!row.student_id && !row.class_id) {
@@ -280,6 +290,12 @@ async function assertModuleRowScope(db, user, row, write = false) {
   }
   if (user.role === 'teacher') {
     const ids = await classesForUser(db, user);
+    if (['calendar', 'announcements', 'holidays', 'events'].includes(row.module_key) && !write) {
+      if (!canRoleViewCalendarRecord(user, row, { teacherClassIds: ids })) {
+        fail(403, 'This calendar record is not available to your role.');
+      }
+      return;
+    }
     if (row.class_id && !ids.includes(row.class_id)) fail(403, 'This record is outside your allocated classes.');
     if (row.student_id) {
       const p = await qOne(db.from('student_profiles').select('class_id').eq('school_id', user.school_id).eq('user_id', row.student_id).maybeSingle(), 'student scope');
@@ -289,6 +305,11 @@ async function assertModuleRowScope(db, user, row, write = false) {
       fail(403, 'You can only open messages you sent or received.');
     }
     return;
+  }
+  if (['calendar', 'announcements', 'holidays', 'events'].includes(row.module_key) && !write) {
+    if (!canRoleViewCalendarRecord(user, row, {})) {
+      fail(403, 'This calendar record is not available to your role.');
+    }
   }
   if (write && !((WRITE_ROLES[row.module_key] || []).includes(user.role))) fail(403, 'You cannot edit this record.');
 }
@@ -417,6 +438,17 @@ async function createModuleRecord(db, user, body) {
   }
   if (moduleKey === 'notification_preferences') {
     data.user_id = user.id;
+  }
+  if (moduleKey === 'certificates' && data.certificate_number) {
+    const existingCert = await qRows(
+      db.from('school_module_records').select('id,data')
+        .eq('school_id', user.school_id).eq('module_key', 'certificates').neq('status', 'archived').limit(2000),
+      'certificate uniqueness check'
+    );
+    const targetNo = String(data.certificate_number).trim().toLowerCase();
+    if (existingCert.some(c => String(c.data?.certificate_number || '').trim().toLowerCase() === targetNo)) {
+      fail(409, `Certificate number "${data.certificate_number}" has already been issued. Generate a new number and try again.`);
+    }
   }
   const { data: row, error } = await db.from('school_module_records').insert({
     school_id: user.school_id,
