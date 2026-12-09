@@ -11,6 +11,7 @@
 const crypto = require('node:crypto');
 const { getClient, assertSecrets, json, sendError, fail } = require('../lib/security');
 const { runSmartRemindersForSchool } = require('../lib/reminders');
+const { runStorageOptimizationForSchool } = require('../lib/storage-optimizer');
 
 function constantTimeEqual(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
@@ -40,7 +41,7 @@ async function handle(req, res) {
 
   const url = new URL(req.url || '/api/cron', 'https://localhost');
   const job = url.searchParams.get('job') || 'smart_reminders';
-  if (job !== 'smart_reminders') {
+  if (job !== 'smart_reminders' && job !== 'storage_compact') {
     fail(400, `Unsupported scheduled job: ${job}`);
   }
 
@@ -62,15 +63,21 @@ async function handle(req, res) {
 
   for (const school of (schools || [])) {
     try {
-      const r = await runSmartRemindersForSchool(db, school.id, null);
-      totalSent += r.sentCount;
-      totalSkipped += r.skippedByPreference;
-      totalFailed += r.failedCount;
-      results.push({ schoolId: school.id, ok: r.ok, sentCount: r.sentCount, skippedByPreference: r.skippedByPreference, failedCount: r.failedCount });
+      if (job === 'storage_compact') {
+        const comp = await runStorageOptimizationForSchool(db, school.id);
+        results.push({ schoolId: school.id, ok: comp.ok, compaction: comp });
+      } else {
+        const r = await runSmartRemindersForSchool(db, school.id, null);
+        totalSent += r.sentCount;
+        totalSkipped += r.skippedByPreference;
+        totalFailed += r.failedCount;
+        const comp = await runStorageOptimizationForSchool(db, school.id, { moduleBatchLimit: 100 }).catch(() => null);
+        results.push({ schoolId: school.id, ok: r.ok, sentCount: r.sentCount, skippedByPreference: r.skippedByPreference, failedCount: r.failedCount, compacted: Boolean(comp?.ok) });
+      }
     } catch (err) {
       totalFailed += 1;
       console.error(`[ArixSchool Cron] School ${school.id} failed:`, err && err.message ? err.message : 'error');
-      results.push({ schoolId: school.id, ok: false, error: 'Reminder run failed for school.' });
+      results.push({ schoolId: school.id, ok: false, error: job === 'storage_compact' ? 'Storage compaction failed for school.' : 'Reminder run failed for school.' });
     }
   }
 

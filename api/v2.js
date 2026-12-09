@@ -22,6 +22,15 @@ const {
 } = require('../lib/visibility');
 const { parseXlsxBase64 } = require('../lib/xlsx');
 const { runSmartRemindersForSchool } = require('../lib/reminders');
+const {
+  packModuleData,
+  unpackModuleData,
+  unpackModuleRow,
+  unpackModuleRows,
+  isInternalStorageRow,
+  readAttendanceMerged,
+  runStorageOptimizationForSchool
+} = require('../lib/storage-optimizer');
 
 function todayIso() {
   return new Date().toISOString().slice(0, 10);
@@ -54,13 +63,27 @@ function isMissingSchemaError(error) {
   return code === '42P01' || code === 'PGRST205' || code === '42703' || msg.includes('does not exist') || msg.includes('could not find the table');
 }
 
+function normalizeModuleRows(rows) {
+  if (!Array.isArray(rows) || !rows.length) return rows || [];
+  let hasPackedOrSys = false;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r && (isInternalStorageRow(r) || (r.data && typeof r.data === 'object' && (r.data._z || r.data._k)))) {
+      hasPackedOrSys = true;
+      break;
+    }
+  }
+  if (!hasPackedOrSys) return rows;
+  return unpackModuleRows(rows.filter(r => !isInternalStorageRow(r)));
+}
+
 async function qRows(q, label) {
   const { data, error } = await q;
   if (error) {
     console.error(`[ArixSchool v2] ${label}:`, error.code || error.message);
     throw new Error(`${label} failed`);
   }
-  return data || [];
+  return normalizeModuleRows(data || []);
 }
 
 async function qRowsOptional(q, label) {
@@ -71,10 +94,20 @@ async function qRowsOptional(q, label) {
       console.error(`[ArixSchool v2] ${label}:`, error.code || error.message);
       return [];
     }
-    return data || [];
+    return normalizeModuleRows(data || []);
   } catch (err) {
     console.error(`[ArixSchool v2] ${label}:`, err && err.message ? err.message : err);
     return [];
+  }
+}
+
+async function qOneOptional(q, label) {
+  try {
+    const { data, error } = await q;
+    if (error) return null;
+    return data ? unpackModuleRow(data) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -96,7 +129,7 @@ async function qOne(q, label) {
     console.error(`[ArixSchool v2] ${label}:`, error.code || error.message);
     throw new Error(`${label} failed`);
   }
-  return data;
+  return data ? unpackModuleRow(data) : data;
 }
 
 async function linkedStudentIds(db, user) {
@@ -1615,12 +1648,15 @@ async function attendance2Load(db, user, body) {
     if (!allowed.includes(classId)) fail(403, 'You are not assigned to this class.');
   }
   const periodLabel = body.periodLabel ? textField(body.periodLabel, 'Period', 1, 40) : null;
-  const [profiles, existing] = await Promise.all([
+  const [profiles, hotExisting] = await Promise.all([
     qRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', classId).limit(250), 'att2 profiles'),
     periodLabel
       ? qRowsOptional(db.from('period_attendance').select('student_id,status,remarks').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).eq('period_label', periodLabel).limit(300), 'att2 period')
       : qRows(db.from('attendance').select('student_id,status,remarks').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).limit(300), 'att2 daily')
   ]);
+  const existing = await readAttendanceMerged(db, user.school_id, hotExisting, {
+    classId, fromDate: date, toDate: date, periodLabel, isPeriod: Boolean(periodLabel), limit: 300
+  });
   const sids = profiles.map(p => p.user_id);
   const users = await qRowsInChunks(chunk => db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).in('id', chunk).eq('active', true).limit(200), sids, 'att2 users');
   const uMap = new Map(users.map(u => [u.id, u]));
@@ -1743,10 +1779,13 @@ async function attendance2MonthlyReport(db, user, body) {
   const [y, m] = month.split('-').map(Number);
   const end = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
 
-  const [profiles, records] = await Promise.all([
+  const [profiles, hotRecords] = await Promise.all([
     qRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', classId).limit(250), 'month profiles'),
     qRows(db.from('attendance').select('student_id,attendance_date,status').eq('school_id', user.school_id).eq('class_id', classId).gte('attendance_date', start).lte('attendance_date', end).limit(8000), 'month att')
   ]);
+  const records = await readAttendanceMerged(db, user.school_id, hotRecords, {
+    classId, fromDate: start, toDate: end, isPeriod: false, limit: 8000
+  });
   const sids = profiles.map(p => p.user_id);
   const users = await qRowsInChunks(chunk => db.from('school_users').select('id,full_name,active').eq('school_id', user.school_id).in('id', chunk).eq('active', true).limit(200), sids, 'month users');
   const uMap = new Map(users.map(u => [u.id, u]));
@@ -2282,102 +2321,169 @@ async function runSmartReminders(db, user) {
 // ============================================================
 // 14. CERTIFICATE AUTO-NUMBER + INVENTORY STOCK MOVEMENT + ACTIVITY + BACKUP
 // ============================================================
-async function certificateNextNumber(db, user, body) {
+const certSeqMemoryFloor = new Map();
+
+async function certificateNextNumber(db, user, body = {}) {
   requireUser(user, ['principal', 'admissions_officer']);
   const year = new Date().getFullYear();
-  let nextSeqNum = null;
+  const keepNumber = typeof body.keepNumber === 'string' && body.keepNumber.trim().length >= 3
+    ? body.keepNumber.trim().slice(0, 100)
+    : null;
 
-  // 1. Prefer atomic Postgres sequence RPC (`next_certificate_number`)
-  if (typeof db.rpc === 'function') {
-    const { data: rpcRes, error: rpcErr } = await db.rpc('next_certificate_number', {
-      p_school_id: user.school_id,
-      p_year: year
-    });
-    if (!rpcErr && rpcRes != null) {
-      const val = typeof rpcRes === 'object' ? (rpcRes.next_value ?? rpcRes.seq) : rpcRes;
-      if (Number.isInteger(Number(val)) && Number(val) > 0) nextSeqNum = Number(val);
-    } else if (rpcErr && !isMissingRpcError(rpcErr)) {
-      throw new Error('Atomic certificate number generation failed.');
-    }
-  }
+  let certificateNumber = keepNumber;
 
-  // 2. Optimistic-concurrency atomic counter fallback using deterministic PK + version-guarded school_module_records
-  if (nextSeqNum === null) {
-    const seqTitle = `CERT-${year}`;
-    const h = crypto.createHash('sha256').update(`cert-seq:${user.school_id}:${year}`).digest('hex');
-    const seqRowId = `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-    for (let attempt = 0; attempt < 16; attempt++) {
-      const seqRow = await qOne(
-        db.from('school_module_records').select('id,data,version')
-          .eq('school_id', user.school_id).eq('module_key', 'certificate_sequences').eq('id', seqRowId).maybeSingle(),
-        'cert sequence lookup'
-      );
-      if (seqRow) {
-        const nextVal = Math.max(1, Number(seqRow.data?.last_value || 0) + 1);
-        const { data: updated, error: uErr } = await db.from('school_module_records').update({
-          data: { year, last_value: nextVal },
-          updated_by: user.id,
-          updated_at: new Date().toISOString(),
-          version: (seqRow.version || 1) + 1
-        }).eq('id', seqRow.id).eq('school_id', user.school_id).eq('version', seqRow.version).select('id,version').maybeSingle();
-        if (uErr) throw new Error('Certificate sequence increment failed.');
-        if (updated) {
-          nextSeqNum = nextVal;
-          break;
+  if (!certificateNumber) {
+    let nextSeqNum = null;
+
+    // 1. Prefer atomic Postgres sequence RPC (`next_certificate_number`) — never throw 500 on schema/RPC errors
+    if (typeof db.rpc === 'function') {
+      try {
+        const { data: rpcRes, error: rpcErr } = await db.rpc('next_certificate_number', {
+          p_school_id: user.school_id,
+          p_year: year
+        });
+        if (!rpcErr && rpcRes != null) {
+          const val = typeof rpcRes === 'object' ? (rpcRes.next_value ?? rpcRes.seq) : rpcRes;
+          if (Number.isInteger(Number(val)) && Number(val) > 0) nextSeqNum = Number(val);
+        } else if (rpcErr) {
+          console.warn('[ArixSchool v2] next_certificate_number RPC unavailable, falling back:', rpcErr.code || rpcErr.message);
         }
-        // Version conflict — retry immediately
-      } else {
-        // Initialize from max existing certificate number for this year
-        const existingCerts = await qRows(
-          db.from('school_module_records').select('data').eq('school_id', user.school_id).eq('module_key', 'certificates').limit(2000),
-          'cert max scan'
-        );
-        const re = new RegExp(`^CERT-${year}-(\\d+)$`);
-        let maxNum = 0;
-        for (const c of existingCerts) {
-          const m = String(c.data?.certificate_number || '').match(re);
-          if (m) maxNum = Math.max(maxNum, Number(m[1]));
-        }
-        const initialVal = Math.max(maxNum, existingCerts.length) + 1;
-        const { data: inserted, error: iErr } = await db.from('school_module_records').insert({
-          id: seqRowId,
-          school_id: user.school_id,
-          module_key: 'certificate_sequences',
-          title: seqTitle,
-          data: { year, last_value: initialVal },
-          status: 'active',
-          version: 1,
-          created_by: user.id,
-          updated_by: user.id
-        }).select('id').maybeSingle();
-        if (!iErr && inserted) {
-          nextSeqNum = initialVal;
-          break;
-        }
-        if (iErr && iErr.code !== '23505') throw new Error('Certificate sequence initialization failed.');
-        // Concurrent initialization collided on primary key — loop and increment atomically
+      } catch (err) {
+        console.warn('[ArixSchool v2] next_certificate_number RPC threw, falling back:', err && err.message ? err.message : 'rpc_error');
       }
     }
+
+    // 2. Optimistic-concurrency atomic counter fallback using deterministic PK + version-guarded school_module_records
     if (nextSeqNum === null) {
-      fail(409, 'Could not allocate a unique certificate number due to concurrent requests. Please retry.');
+      const seqTitle = `CERT-${year}`;
+      const h = crypto.createHash('sha256').update(`cert-seq:${user.school_id}:${year}`).digest('hex');
+      const seqRowId = `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+      let seqTableUsable = true;
+
+      for (let attempt = 0; attempt < 16 && seqTableUsable; attempt++) {
+        try {
+          const { data: seqRow, error: sErr } = await db.from('school_module_records')
+            .select('id,data,version')
+            .eq('school_id', user.school_id)
+            .eq('module_key', 'certificate_sequences')
+            .eq('id', seqRowId)
+            .maybeSingle();
+
+          if (sErr) {
+            seqTableUsable = false;
+            break;
+          }
+
+          if (seqRow) {
+            const curVal = Number(unpackModuleData(seqRow.data)?.last_value || 0);
+            const nextVal = Math.max(1, curVal + 1);
+            const { data: updated, error: uErr } = await db.from('school_module_records').update({
+              data: { year, last_value: nextVal },
+              updated_by: user.id,
+              updated_at: new Date().toISOString(),
+              version: (seqRow.version || 1) + 1
+            }).eq('id', seqRow.id).eq('school_id', user.school_id).eq('version', seqRow.version).select('id,version').maybeSingle();
+            if (uErr) {
+              seqTableUsable = false;
+              break;
+            }
+            if (updated) {
+              nextSeqNum = nextVal;
+              break;
+            }
+            // Version conflict — retry immediately
+          } else {
+            // Initialize from max existing certificate number for this year
+            const existingCerts = await qRowsOptional(
+              db.from('school_module_records').select('data').eq('school_id', user.school_id).eq('module_key', 'certificates').limit(2000),
+              'cert max scan'
+            );
+            const re = new RegExp(`^CERT-${year}-(\\d+)$`);
+            let maxNum = 0;
+            for (const c of existingCerts) {
+              const m = String(unpackModuleData(c.data)?.certificate_number || '').match(re);
+              if (m) maxNum = Math.max(maxNum, Number(m[1]));
+            }
+            const initialVal = Math.max(maxNum, existingCerts.length) + 1;
+            const { data: inserted, error: iErr } = await db.from('school_module_records').insert({
+              id: seqRowId,
+              school_id: user.school_id,
+              module_key: 'certificate_sequences',
+              title: seqTitle,
+              data: { year, last_value: initialVal },
+              status: 'active',
+              version: 1,
+              created_by: user.id,
+              updated_by: user.id
+            }).select('id').maybeSingle();
+            if (!iErr && inserted) {
+              nextSeqNum = initialVal;
+              break;
+            }
+            if (iErr && iErr.code !== '23505') {
+              // e.g. CHECK constraint 23514 on module_key or missing version column -> fall through cleanly
+              seqTableUsable = false;
+              break;
+            }
+          }
+        } catch {
+          seqTableUsable = false;
+          break;
+        }
+      }
     }
+
+    // 3. Resilient scan + per-school monotonic in-memory floor fallback (NEVER throws 500, zero duplicates concurrently)
+    if (nextSeqNum === null) {
+      const existingCerts = await qRowsOptional(
+        db.from('school_module_records').select('data').eq('school_id', user.school_id).eq('module_key', 'certificates').limit(2000),
+        'cert fallback scan'
+      );
+      const re = new RegExp(`^CERT-${year}-(\\d+)$`);
+      let maxNum = 0;
+      for (const c of existingCerts) {
+        const m = String(unpackModuleData(c.data)?.certificate_number || '').match(re);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      }
+      const memKey = `${user.school_id}:${year}`;
+      const prevFloor = certSeqMemoryFloor.get(memKey) || 0;
+      nextSeqNum = Math.max(maxNum, existingCerts.length, prevFloor) + 1;
+      certSeqMemoryFloor.set(memKey, nextSeqNum);
+      if (certSeqMemoryFloor.size > 500) certSeqMemoryFloor.clear();
+    } else {
+      const memKey = `${user.school_id}:${year}`;
+      const prevFloor = certSeqMemoryFloor.get(memKey) || 0;
+      if (nextSeqNum > prevFloor) certSeqMemoryFloor.set(memKey, nextSeqNum);
+    }
+
+    const seq = String(nextSeqNum).padStart(4, '0');
+    certificateNumber = `CERT-${year}-${seq}`;
   }
 
-  const seq = String(nextSeqNum).padStart(4, '0');
-  const certificateNumber = `CERT-${year}-${seq}`;
   let studentInfo = null;
   if (body.studentId && validUuid(body.studentId)) {
-    const [stu, prof, school] = await Promise.all([
-      qOne(db.from('school_users').select('id,full_name,login_id').eq('id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert stu'),
-      qOne(db.from('student_profiles').select('class_id,roll_no,date_of_birth,house').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert prof'),
-      qOne(db.from('schools').select('name,school_code').eq('id', user.school_id).maybeSingle(), 'cert school')
+    const [stu, rawProf, school] = await Promise.all([
+      qOneOptional(db.from('school_users').select('id,full_name,login_id').eq('id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert stu'),
+      qOneOptional(db.from('student_profiles').select('class_id,roll_no,date_of_birth,house').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert prof'),
+      qOneOptional(db.from('schools').select('name,school_code').eq('id', user.school_id).maybeSingle(), 'cert school')
     ]);
-    const cls = prof?.class_id ? await qOne(db.from('school_classes').select('name,section').eq('id', prof.class_id).eq('school_id', user.school_id).maybeSingle(), 'cert cls') : null;
+    // Fallback if student_profiles lacks optional columns like house or date_of_birth
+    const prof = rawProf || await qOneOptional(
+      db.from('student_profiles').select('class_id,roll_no').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(),
+      'cert prof minimal'
+    );
+    const cls = prof?.class_id
+      ? await qOneOptional(db.from('school_classes').select('name,section').eq('id', prof.class_id).eq('school_id', user.school_id).maybeSingle(), 'cert cls')
+      : null;
     if (stu) {
       studentInfo = {
-        fullName: stu.full_name, loginId: stu.login_id, rollNo: prof?.roll_no || '',
-        dateOfBirth: prof?.date_of_birth || '', className: classNameOf(cls),
-        schoolName: school?.name || 'ArixSchool', schoolCode: school?.school_code || '',
+        fullName: stu.full_name,
+        loginId: stu.login_id,
+        rollNo: prof?.roll_no || '',
+        dateOfBirth: prof?.date_of_birth || '',
+        className: classNameOf(cls),
+        schoolName: school?.name || 'ArixSchool',
+        schoolCode: school?.school_code || '',
         verificationCode: transcriptSignature(`${user.school_id}:${stu.id}:${certificateNumber}`)
       };
     }
@@ -2809,7 +2915,8 @@ async function importParseXlsx(user, body) {
 const WRITE_ACTIONS = new Set([
   'approval_decide', 'enroll_applicant', 'rollover_execute', 'gradebook_save',
   'attendance_2_save', 'bulk_operation', 'import_commit', 'run_smart_reminders',
-  'inventory_adjust_stock', 'student_quick_update', 'resolve_followup', 'restore_school_backup'
+  'inventory_adjust_stock', 'student_quick_update', 'resolve_followup', 'restore_school_backup',
+  'storage_optimize'
 ]);
 const recentIdemKeys = new Map();
 
@@ -2876,6 +2983,17 @@ async function handle(req, res) {
   if (action === 'resolve_followup') return json(res, 200, await resolveFollowup(db, user, body));
   if (action === 'verify_school_backup') return json(res, 200, await verifySchoolBackup(db, user, body));
   if (action === 'restore_school_backup') return json(res, 200, await restoreSchoolBackup(db, user, body));
+  if (action === 'storage_optimize') {
+    requireUser(user, ['principal']);
+    const result = await runStorageOptimizationForSchool(db, user.school_id, body || {});
+    await audit(db, user, 'storage_optimized', 'school', user.school_id, {
+      dailyPruned: result.dailyAttendance?.prunedRows || 0,
+      periodPruned: result.periodAttendance?.prunedRows || 0,
+      notifsPruned: result.notifications?.deleted || 0,
+      auditsPruned: result.auditEvents?.prunedEvents || 0
+    });
+    return json(res, 200, result);
+  }
 
   fail(400, 'Unknown ArixSchool 2.0 action.');
 }

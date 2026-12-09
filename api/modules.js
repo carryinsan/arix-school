@@ -12,6 +12,7 @@ const {
   safeText
 } = require('../lib/notifications');
 const { canRoleViewCalendarRecord } = require('../lib/visibility');
+const { packModuleData, unpackModuleData, unpackModuleRow, unpackModuleRows, isInternalStorageRow } = require('../lib/storage-optimizer');
 
 const MODULE_SCHEMAS = {
   academic_years: { roles: ['principal'], fields: { year_name: S(2, 30, true), start_date: D(), end_date: D(), status: E(['planning', 'active', 'closed']) } },
@@ -379,7 +380,8 @@ async function listModuleRecords(db, user, body) {
     }
   }
 
-  const rows = await qRows(q, 'module records');
+  const rawRows = await qRows(q, 'module records');
+  const rows = unpackModuleRows(rawRows.filter(r => !isInternalStorageRow(r)));
   // Fail closed for modules whose rows do not carry the access link required by family/student roles.
   const visible = [];
   for (const row of rows) {
@@ -456,15 +458,16 @@ async function createModuleRecord(db, user, body) {
       'certificate uniqueness check'
     );
     const targetNo = String(data.certificate_number).trim().toLowerCase();
-    if (existingCert.some(c => String(c.data?.certificate_number || '').trim().toLowerCase() === targetNo)) {
+    if (existingCert.some(c => String(unpackModuleData(c.data)?.certificate_number || '').trim().toLowerCase() === targetNo)) {
       fail(409, `Certificate number "${data.certificate_number}" has already been issued. Generate a new number and try again.`);
     }
   }
-  const { data: row, error } = await db.from('school_module_records').insert({
+  const packedData = packModuleData(moduleKey, data);
+  const { data: rawRow, error } = await db.from('school_module_records').insert({
     school_id: user.school_id,
     module_key: moduleKey,
     title,
-    data,
+    data: packedData,
     status: body.status ? textField(body.status, 'Status', 1, 40) : 'active',
     student_id: data.student_id || null,
     class_id: data.class_id || null,
@@ -475,6 +478,7 @@ async function createModuleRecord(db, user, body) {
     if (error.code === '23505') fail(409, 'A conflicting record already exists. Refresh and retry.');
     throw new Error('module record creation failed');
   }
+  const row = unpackModuleRow(rawRow);
   await audit(db, user, 'module_record_created', moduleKey, row.id, { version: row.version });
   // Dispatch privacy-filtered student & parent notifications when applicable
   await notifyForModuleRecord(db, user.school_id, moduleKey, row, false, user);
@@ -496,8 +500,8 @@ function mergeModuleEdit(base, current, submitted, label) {
 async function updateModuleRecord(db, user, body) {
   const id = textField(body.id, 'Record ID', 36, 36);
   if (!validUuid(id)) fail(400, 'Record ID is invalid.');
-  let row = await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record');
-  if (!row) fail(404, 'Record not found.');
+  let row = unpackModuleRow(await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record'));
+  if (!row || isInternalStorageRow(row)) fail(404, 'Record not found.');
   ensureModuleAccess(user, row.module_key, true);
   await assertModuleRowScope(db, user, row, true);
 
@@ -505,10 +509,10 @@ async function updateModuleRecord(db, user, body) {
   if (!Number.isInteger(expected) || expected < 1 || expected > row.version) fail(409, 'This record version is no longer available. Refresh before saving.');
   let base = row;
   if (expected !== row.version) {
-    base = await qOne(db.from('school_module_record_revisions')
+    base = unpackModuleRow(await qOne(db.from('school_module_record_revisions')
       .select('record_id,school_id,version,title,data,status,student_id,class_id,updated_at')
       .eq('record_id', id).eq('school_id', user.school_id).eq('version', expected).maybeSingle(),
-      'module record revision');
+      'module record revision'));
     if (!base) fail(409, 'This version is too old to merge safely. Refresh before saving.');
   }
 
@@ -541,19 +545,21 @@ async function updateModuleRecord(db, user, body) {
     if (row.module_key === 'student_portfolios' && user.role === 'student' && data.student_id !== user.id) fail(403, 'Students may only edit their own portfolio.');
     await validateRefs(db, user, row.module_key, data);
 
-    const { data: updated, error } = await db.from('school_module_records').update({
-      title, data, status, student_id: data.student_id || null, class_id: data.class_id || null,
+    const packedUpdateData = packModuleData(row.module_key, data);
+    const { data: rawUpdated, error } = await db.from('school_module_records').update({
+      title, data: packedUpdateData, status, student_id: data.student_id || null, class_id: data.class_id || null,
       updated_by: user.id, updated_at: new Date().toISOString(), version: row.version + 1
     }).eq('id', id).eq('school_id', user.school_id).eq('version', row.version)
       .select('id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at').maybeSingle();
     if (error) throw new Error('module record update failed');
-    if (updated) {
+    if (rawUpdated) {
+      const updated = unpackModuleRow(rawUpdated);
       await audit(db, user, 'module_record_updated', row.module_key, id, { version: updated.version, mergedFromVersion: expected, mergeAttempt: attempt + 1 });
       await notifyForModuleRecord(db, user.school_id, row.module_key, updated, true, user);
       return updated;
     }
 
-    row = await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record retry');
+    row = unpackModuleRow(await qOne(db.from('school_module_records').select('*').eq('id', id).eq('school_id', user.school_id).maybeSingle(), 'module record retry'));
     if (!row) fail(404, 'Record was deleted before it could be saved.');
   }
   fail(409, 'This record is being updated by other users. Refresh and retry the save.');
@@ -607,11 +613,11 @@ async function listRecordRevisions(db, user, body) {
   if (!row) fail(404, 'Record not found.');
   ensureModuleAccess(user, row.module_key, false);
   await assertModuleRowScope(db, user, row, false);
-  const revs = await qRows(
+  const revs = unpackModuleRows(await qRows(
     db.from('school_module_record_revisions').select('id,version,title,status,data,changed_by,created_at')
       .eq('school_id', user.school_id).eq('record_id', id).order('version', { ascending: false }).limit(50),
     'record revisions'
-  );
+  ));
   return { ok: true, current: { id: row.id, version: row.version, title: row.title, status: row.status, updated_at: row.updated_at }, revisions: revs };
 }
 

@@ -3,6 +3,7 @@
  const { fail, getClient, assertSecrets, json, parseBody, assertPost, assertOrigin, clientIp, rateLimit, hashPassword, randomId, randomPassword, transcriptSignature, getSessionUser, destroySession, requireUser, textField, validUuid, strictIsoDateTime, audit, sendError } = require('../lib/security');
  const { notifyStudentsAndParents, notifyStudentsAndParentsDetailed, insertBatchDetailed, notifyClass, notifyUsers, notifyRoles, notifyClassTeachers, safeText } = require('../lib/notifications');
 const { filterPublishedScores } = require('../lib/visibility');
+const { readAttendanceMerged, maybePruneNotificationsBackground } = require('../lib/storage-optimizer');
  function ensureUuid(value, label) { if (!validUuid(value)) fail(400, `${label} is invalid.`);
  return value;
  } function dateValue(value, label = 'Date', optional = false) { if (optional && (value === undefined || value === null || value === '')) return null;
@@ -393,7 +394,8 @@ function xlsxRows(buffer) { const files = zipFileEntries(buffer);
  } async function dashboard(db, user) { const school = await queryOne(db.from('schools').select('id,school_code,name,created_at').eq('id',user.school_id).single(), 'school');
  if (user.role === 'student') { const profile = await getStudentProfile(db, user);
  if (!profile) fail(404, 'Student profile was not found. Contact the school office.');
- const [attendance, scores, remarks, classRow] = await Promise.all([ queryRows(db.from('attendance').select('attendance_date,status').eq('school_id',user.school_id).eq('student_id', user.id).order('attendance_date', { ascending: false }).limit(500), 'student attendance'), queryRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).eq('student_id', user.id).order('created_at', { ascending: false}).limit(500), 'student scores').then(filterPublishedScores), queryRows(db.from('student_remarks').select('id,category,note,assessment_id,created_at').eq('school_id',user.school_id).eq('student_id', user.id).order('created_at', { ascending: false }).limit(300), 'student remarks'), (profile.class_id ? queryOne(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).eq('id',profile.class_id).maybeSingle(), 'student class') : Promise.resolve(null)) ]);
+ const [hotAttendance, scores, remarks, classRow] = await Promise.all([ queryRows(db.from('attendance').select('attendance_date,status').eq('school_id',user.school_id).eq('student_id', user.id).order('attendance_date', { ascending: false }).limit(500), 'student attendance'), queryRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).eq('student_id', user.id).order('created_at', { ascending: false}).limit(500), 'student scores').then(filterPublishedScores), queryRows(db.from('student_remarks').select('id,category,note,assessment_id,created_at').eq('school_id',user.school_id).eq('student_id', user.id).order('created_at', { ascending: false }).limit(300), 'student remarks'), (profile.class_id ? queryOne(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).eq('id',profile.class_id).maybeSingle(), 'student class') : Promise.resolve(null)) ]);
+ const attendance = await readAttendanceMerged(db, user.school_id, hotAttendance, { studentId: user.id, classId: profile.class_id || null, limit: 500 });
  const assessmentIds = [...new Set([...scores.map(s => s.assessment_id), ...remarks.map(r =>r.assessment_id).filter(Boolean)])];
  const assessments = assessmentIds.length ? await queryRows(db.from('assessments').select('id,name,assessment_type,assessment_date,total_marks,subject_id').eq('school_id', user.school_id).in('id',assessmentIds).limit(500), 'student assessments') : [];
  const subjectIds = [...new Set(assessments.map(a => a.subject_id))];
@@ -409,7 +411,7 @@ function xlsxRows(buffer) { const files = zipFileEntries(buffer);
  if (user.role === 'parent') {
    const children = await listStudents(db, user);
    const childIds = children.map(c => c.id);
-   const [attRows, scoreRows, remarkRows, loanRows, feeRows, unreadCount] = await Promise.all([
+   const [hotAttRows, scoreRows, remarkRows, loanRows, feeRows, unreadCount] = await Promise.all([
      childIds.length ? queryRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).in('student_id', childIds).order('attendance_date', { ascending: false }).limit(1000), 'parent child attendance') : [],
      childIds.length ? queryRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('student_id', childIds).limit(1000), 'parent child scores').then(filterPublishedScores) : [],
      childIds.length ? queryRows(db.from('student_remarks').select('student_id,category,note,created_at').eq('school_id', user.school_id).in('student_id', childIds).order('created_at', { ascending: false }).limit(200), 'parent child remarks') : [],
@@ -417,6 +419,7 @@ function xlsxRows(buffer) { const files = zipFileEntries(buffer);
      childIds.length ? db.from('fee_invoices').select('student_id,status,amount,discount_amount').eq('school_id', user.school_id).in('student_id', childIds).in('status', ['unpaid', 'partial', 'overdue']).limit(200).then(r => r.data || []).catch(() => []) : [],
      db.from('user_notifications').select('id', { count: 'exact', head: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false).then(r => r.count || 0).catch(() => 0)
    ]);
+   const attRows = childIds.length ? await readAttendanceMerged(db, user.school_id, hotAttRows, { studentIds: childIds, limit: 1000 }) : [];
    const aIds = [...new Set(scoreRows.map(s => s.assessment_id).filter(Boolean))];
    const assessRows = aIds.length ? await queryRows(db.from('assessments').select('id,total_marks').eq('school_id', user.school_id).in('id', aIds).limit(500), 'parent child assessments') : [];
    const totalByAssess = new Map(assessRows.map(a => [a.id, Number(a.total_marks)]));
@@ -1643,6 +1646,7 @@ return json(res,200,{ok:true,user:data});
    requireUser(user, ALL_ROLES);
    if (body.all === true) {
      await db.from('user_notifications').update({ is_read: true }).eq('school_id', user.school_id).eq('user_id', user.id).eq('is_read', false);
+     maybePruneNotificationsBackground(db, user.school_id);
      return json(res, 200, { ok: true, unreadCount: 0 });
    }
    const ids = Array.isArray(body.ids) ? body.ids.filter(id => validUuid(id)).slice(0, 100) : [];

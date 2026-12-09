@@ -3,6 +3,10 @@
     {
       "path": "/api/cron?job=smart_reminders",
       "schedule": "0 7 * * *"
+    },
+    {
+      "path": "/api/cron?job=storage_compact",
+      "schedule": "0 2 * * *"
     }
   ],
   "headers": [

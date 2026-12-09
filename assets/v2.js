@@ -1303,6 +1303,11 @@
     try { boot = await ensureBoot(); }
     catch (err) { toast(err?.message || 'Could not load students for Certificate Studio. Please retry.', 'error'); return; }
     const students = boot.students || [];
+    if (!students.length) {
+      openOverlay('Certificate Studio', 'Auto-numbered official certificates with automatic student autofill and print-ready PDF.',
+        '<div class="v2-empty">No active students found in this school yet. Add a student first to issue a certificate.</div>', true);
+      return;
+    }
     const body = openOverlay('Certificate Studio', 'Auto-numbered official certificates with automatic student autofill and print-ready PDF.', `
       <div class="v2-toolbar">
         <select id="v2-cert-student" class="v2-select" style="flex:1">${students.map(s => `<option value="${esc(s.id)}" ${s.id === preselectedStudentId ? 'selected' : ''}>${esc(s.full_name)}${s.roll_no ? ' · Roll ' + esc(s.roll_no) : ''}</option>`).join('')}</select>
@@ -1314,7 +1319,8 @@
         </select>
       </div>
       <div class="v2-toolbar">
-        <input type="text" id="v2-cert-no" class="v2-input" placeholder="Auto certificate number…" readonly>
+        <input type="text" id="v2-cert-no" class="v2-input" style="flex:1" maxlength="100" placeholder="Certificate number (auto-generated or custom)…">
+        <button type="button" class="v2-pill-btn" id="v2-cert-regen" title="Generate a fresh sequential certificate number">Regenerate No.</button>
         <input type="date" id="v2-cert-date" class="v2-input" value="${esc(todayStr())}">
       </div>
       <textarea id="v2-cert-body" class="v2-input" style="width:100%;min-height:90px" placeholder="Certificate statement (auto-filled from student details)…"></textarea>
@@ -1322,53 +1328,99 @@
         <button type="button" class="v2-pill-btn primary" id="v2-cert-issue">Save &amp; Print Official PDF</button>
       </div>`, true);
 
+    const studentSel = body.querySelector('#v2-cert-student');
+    const typeSel = body.querySelector('#v2-cert-type');
+    const certNoInput = body.querySelector('#v2-cert-no');
+    const dateInput = body.querySelector('#v2-cert-date');
+    const bodyInput = body.querySelector('#v2-cert-body');
+    const regenBtn = body.querySelector('#v2-cert-regen');
+    const issueBtn = body.querySelector('#v2-cert-issue');
+
     let info = null;
-    async function refreshAuto() {
-      const sid = body.querySelector('#v2-cert-student').value;
+    function fillStatement() {
+      const ctype = typeSel.value;
+      const issueDate = dateInput.value || todayStr();
+      const selStudent = students.find(s => s.id === studentSel.value);
+      const fullName = info?.fullName || selStudent?.full_name || 'Student';
+      const loginId = info?.loginId || selStudent?.login_id || '';
+      const rollNo = info?.rollNo || selStudent?.roll_no || '';
+      const className = info?.className || '';
+      const schoolName = info?.schoolName || sessionSchool?.name || 'ArixSchool';
+      bodyInput.value = `This is to certify that ${fullName}${loginId ? ' (Student ID: ' + loginId + (rollNo ? ', Roll No: ' + rollNo : '') + ')' : (rollNo ? ' (Roll No: ' + rollNo + ')' : '')} is a bonafide student${className ? ' of ' + className : ''} at ${schoolName}. This ${ctype} is issued on ${issueDate} from official school records.`;
+    }
+
+    function localFallbackCertNo() {
+      const yr = new Date().getFullYear();
+      const suffix = String(Date.now()).slice(-4);
+      return `CERT-${yr}-${suffix}`;
+    }
+
+    async function refreshAuto(forceNewNumber = false) {
+      const sid = studentSel.value;
       if (!sid) return;
+      const existingNo = forceNewNumber ? '' : certNoInput.value.trim();
+      if (!existingNo) certNoInput.placeholder = 'Generating certificate number…';
       try {
-        const r = await v2('certificate_next_number', { studentId: sid });
-        info = r.studentInfo;
-        body.querySelector('#v2-cert-no').value = r.certificateNumber;
-        const ctype = body.querySelector('#v2-cert-type').value;
-        if (info) {
-          body.querySelector('#v2-cert-body').value = `This is to certify that ${info.fullName} (Student ID: ${info.loginId}${info.rollNo ? ', Roll No: ' + info.rollNo : ''}) is a bonafide student of ${info.className} at ${info.schoolName}. This ${ctype} is issued on ${r.issueDate} from official school records.`;
-        }
+        const payload = { studentId: sid };
+        if (existingNo) payload.keepNumber = existingNo;
+        const r = await v2('certificate_next_number', payload);
+        info = r.studentInfo || info;
+        if (r.certificateNumber) certNoInput.value = r.certificateNumber;
+        if (r.issueDate && !dateInput.value) dateInput.value = r.issueDate;
+        fillStatement();
       } catch (err) {
-        toast(err?.message || 'Could not generate certificate number. Please retry.', 'error');
+        if (!certNoInput.value.trim()) {
+          certNoInput.value = localFallbackCertNo();
+        }
+        fillStatement();
+        toast(err?.message ? `${err.message} You can edit the certificate number manually.` : 'Auto-number unavailable; editable fallback number applied.', 'error');
+      } finally {
+        certNoInput.placeholder = 'Certificate number (auto-generated or custom)…';
       }
     }
-    body.querySelector('#v2-cert-student').addEventListener('change', refreshAuto);
-    body.querySelector('#v2-cert-type').addEventListener('change', refreshAuto);
-    await refreshAuto();
 
-    body.querySelector('#v2-cert-issue').addEventListener('click', async () => {
-      const sid = body.querySelector('#v2-cert-student').value;
-      const certType = body.querySelector('#v2-cert-type').value;
-      const certNo = body.querySelector('#v2-cert-no').value;
-      const issueDate = body.querySelector('#v2-cert-date').value;
-      const statement = body.querySelector('#v2-cert-body').value.trim();
+    studentSel.addEventListener('change', () => refreshAuto(false));
+    typeSel.addEventListener('change', fillStatement);
+    dateInput.addEventListener('change', fillStatement);
+    regenBtn.addEventListener('click', () => refreshAuto(true));
+    await refreshAuto(true);
+
+    issueBtn.addEventListener('click', async () => {
+      const sid = studentSel.value;
+      const certType = typeSel.value;
+      const certNo = certNoInput.value.trim();
+      const issueDate = dateInput.value || todayStr();
+      const statement = bodyInput.value.trim();
+      if (!sid) { toast('Please select a student.', 'error'); studentSel.focus(); return; }
+      if (!certNo) { toast('Please enter or generate a certificate number.', 'error'); certNoInput.focus(); return; }
+      if (!issueDate) { toast('Please choose an issue date.', 'error'); dateInput.focus(); return; }
+      issueBtn.disabled = true;
       try {
+        const selStudent = students.find(s => s.id === sid);
+        const studentName = info?.fullName || selStudent?.full_name || 'Student';
         await modApi('create', {
           module: 'certificates',
-          title: `${certType} — ${info?.fullName || 'Student'}`,
+          title: `${certType} — ${studentName}`,
           status: 'issued',
           data: { student_id: sid, certificate_type: certType, certificate_number: certNo, issue_date: issueDate, status: 'issued' }
         });
         toast('Certificate saved and issued.', 'success');
         printOfficialCertificate({
           schoolName: info?.schoolName || sessionSchool?.name || 'ArixSchool',
-          studentName: info?.fullName || 'Student',
+          studentName,
           className: info?.className || '',
-          rollNo: info?.rollNo || '',
-          loginId: info?.loginId || '',
+          rollNo: info?.rollNo || selStudent?.roll_no || '',
+          loginId: info?.loginId || selStudent?.login_id || '',
           certificateType: certType,
           certificateNumber: certNo,
           issueDate,
           statement,
           verificationCode: info?.verificationCode || ''
         });
-      } catch (e) { toast(e.message, 'error'); }
+        // Automatically prepare the next sequential number for back-to-back issuance
+        await refreshAuto(true);
+      } catch (e) { toast(e?.message || 'Could not issue certificate.', 'error'); }
+      finally { issueBtn.disabled = false; }
     });
   }
 

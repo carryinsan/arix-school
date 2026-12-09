@@ -1037,6 +1037,172 @@ test('17. gradebookLoad chunks large .in() queries to <=80 IDs per batch and han
 });
 
 // ============================================================================
+// TEST 18: Lossless Module JSONB Packing, SQL-Pinned Keys & Compression Ratio
+// ============================================================================
+test('18. Storage optimizer packs/unpacks module JSONB losslessly and preserves SQL-pinned keys', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const certPayload = {
+    student_id: STUDENT_1_ID,
+    certificate_type: 'Bonafide Certificate',
+    certificate_number: 'CERT-2026-0042',
+    issue_date: '2026-12-09',
+    status: 'issued',
+    notes: 'Issued for scholarship verification with official school seal and principal signature. '.repeat(6),
+    template_key: ''
+  };
+  const packed = opt.packModuleData('certificates', certPayload);
+  // SQL-pinned keys MUST remain in plaintext at top level
+  assert.equal(packed.certificate_number, 'CERT-2026-0042');
+  assert.equal(packed.status, 'issued');
+  assert.ok(JSON.stringify(packed).length < JSON.stringify(certPayload).length * 0.55, 'Expected strong compression on verbose payload');
+
+  const unpacked = opt.unpackModuleData(packed);
+  assert.equal(unpacked.student_id, STUDENT_1_ID);
+  assert.equal(unpacked.certificate_number, 'CERT-2026-0042');
+  assert.equal(unpacked.certificate_type, 'Bonafide Certificate');
+  assert.equal(unpacked.notes, certPayload.notes);
+  assert.equal(unpacked.template_key, undefined); // empty string stripped
+
+  // Legacy uncompressed payloads pass through untouched
+  const legacy = { foo: 'bar', count: 0, active: false };
+  assert.deepEqual(opt.unpackModuleData(legacy), legacy);
+});
+
+// ============================================================================
+// TEST 19: Bit-Packed Monthly Attendance Archival (>95% reduction) + Merged Reads
+// ============================================================================
+test('19. Bit-packed attendance archival achieves >95% reduction, verifies SHA-256, and reads seamlessly', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const oldMonth = '2025-10';
+  const students = Array.from({ length: 40 }, () => crypto.randomUUID());
+  const attRows = [];
+  for (let day = 1; day <= 22; day++) {
+    const dStr = `${oldMonth}-${String(day).padStart(2, '0')}`;
+    for (let si = 0; si < students.length; si++) {
+      const status = (si === 3 && day % 5 === 0) ? 'absent' : ((si === 7 && day === 10) ? 'late' : 'present');
+      attRows.push({
+        id: crypto.randomUUID(),
+        school_id: SCHOOL_ID,
+        class_id: CLASS_10A,
+        student_id: students[si],
+        attendance_date: dStr,
+        status,
+        remarks: status === 'absent' ? 'Medical leave' : ''
+      });
+    }
+  }
+  db.tables.attendance.push(...attRows);
+  const rawBytes = JSON.stringify(attRows).length;
+
+  const res = await opt.compactAttendanceTable(db, SCHOOL_ID, false, 35);
+  assert.equal(res.archivedRows, 880);
+  assert.equal(res.prunedRows, 880);
+  assert.equal(res.archivesWritten, 1);
+  assert.equal(db.tables.attendance.filter(r => r.attendance_date.startsWith('2025-10')).length, 0, 'Archived old rows should be pruned after verified archival');
+
+  const arcRow = db.tables.school_module_records.find(r => r.data?._sys === 'att_arc');
+  assert.ok(arcRow, 'Archive row must exist');
+  const packedBytes = JSON.stringify(arcRow.data).length;
+  const ratio = 1 - (packedBytes / rawBytes);
+  assert.ok(ratio > 0.95, `Expected >95% compression ratio on 880 attendance rows, got ${(ratio * 100).toFixed(2)}%`);
+
+  // Transparent merged read restores all 880 rows identically
+  const merged = await opt.readAttendanceMerged(db, SCHOOL_ID, [], {
+    classId: CLASS_10A, fromDate: '2025-10-01', toDate: '2025-10-31', limit: 2000
+  });
+  assert.equal(merged.length, 880);
+  const absentMerged = merged.filter(r => r.status === 'absent');
+  assert.equal(absentMerged.length, 4);
+  assert.equal(absentMerged[0].remarks, 'Medical leave');
+});
+
+// ============================================================================
+// TEST 20: Notification Deduplication, Compaction & Rolling Window Pruning
+// ============================================================================
+test('20. Notification deduplication, compaction, and rolling pruning reduce bloat safely', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const deduped = opt.dedupeNotificationBatch([
+    { school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: '  Homework   Due  ', body: 'Complete   chapter 4', attendance_date: '2026-12-09', status: 'homework', is_read: false },
+    { school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Homework Due', body: 'Complete chapter 4', attendance_date: '2026-12-09', status: 'homework', is_read: false }
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].title, 'Homework Due');
+
+  const oldRead = new Date(Date.now() - 20 * 86400000).toISOString();
+  const oldUnread = new Date(Date.now() - 50 * 86400000).toISOString();
+  const recentUnread = new Date(Date.now() - 2 * 86400000).toISOString();
+  db.tables.user_notifications.push(
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Old Read', body: 'x', is_read: true, created_at: oldRead },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Old Unread', body: 'x', is_read: false, created_at: oldUnread },
+    { id: crypto.randomUUID(), school_id: SCHOOL_ID, user_id: STUDENT_1_ID, title: 'Recent', body: 'x', is_read: false, created_at: recentUnread }
+  );
+  const pruned = await opt.pruneUserNotifications(db, SCHOOL_ID);
+  assert.equal(pruned.deleted, 2);
+  assert.equal(db.tables.user_notifications.length, 1);
+  assert.equal(db.tables.user_notifications[0].title, 'Recent');
+});
+
+// ============================================================================
+// TEST 21: Certificate Studio Resilience — Never Throws 500 Under Broken RPC / Constraints
+// ============================================================================
+test('21. Certificate Studio never throws 500 even when RPC errors or certificate_sequences is blocked', async () => {
+  const db = seedBaseDb();
+  // Simulate broken RPC (e.g. 42P01 missing school_sequences table) AND CHECK constraint 23514 on certificate_sequences
+  db.rpc = async () => ({ data: null, error: { code: '42P01', message: 'relation "school_sequences" does not exist' } });
+  db.hooks.beforeInsert = async (table, payload) => {
+    if (table === 'school_module_records' && payload[0]?.module_key === 'certificate_sequences') {
+      return { code: '23514', message: 'violates check constraint school_module_records_module_key_check' };
+    }
+    return null;
+  };
+
+  // Concurrent calls must all succeed with unique sequential numbers and never throw 500
+  const results = await Promise.all([
+    v2Internals.certificateNextNumber(db, PRINCIPAL, { studentId: STUDENT_1_ID }),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, { studentId: STUDENT_1_ID }),
+    v2Internals.certificateNextNumber(db, PRINCIPAL, { studentId: STUDENT_1_ID })
+  ]);
+  assert.equal(results.every(r => r.ok && /^CERT-\d{4}-\d{4,}$/.test(r.certificateNumber)), true);
+  assert.equal(new Set(results.map(r => r.certificateNumber)).size, 3);
+  assert.equal(results[0].studentInfo.fullName, 'Aarav Patel');
+
+  // keepNumber reuses existing number without burning a new sequence
+  const kept = await v2Internals.certificateNextNumber(db, PRINCIPAL, {
+    studentId: STUDENT_1_ID,
+    keepNumber: results[0].certificateNumber
+  });
+  assert.equal(kept.certificateNumber, results[0].certificateNumber);
+});
+
+// ============================================================================
+// TEST 22: End-to-End Storage Optimization Orchestrator & Audit Compaction
+// ============================================================================
+test('22. runStorageOptimizationForSchool compacts audits, notifications, legacy modules, and ephemeral rows safely', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const oldIso = new Date(Date.now() - 40 * 86400000).toISOString();
+  for (let i = 0; i < 15; i++) {
+    db.tables.audit_events.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      actor_user_id: PRINCIPAL_ID,
+      action: 'attendance_2_saved',
+      entity_type: 'class',
+      entity_id: CLASS_10A,
+      metadata: { count: 40, empty: '', nil: null },
+      created_at: oldIso
+    });
+  }
+  const summary = await opt.runStorageOptimizationForSchool(db, SCHOOL_ID);
+  assert.equal(summary.ok, true);
+  assert.equal(summary.auditEvents.archivedEvents, 15);
+  assert.equal(summary.auditEvents.prunedEvents, 15);
+  assert.equal(db.tables.audit_events.length, 0);
+});
+
+// ============================================================================
 // Runner
 // ============================================================================
 (async () => {
