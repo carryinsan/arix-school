@@ -15,10 +15,27 @@
 
   async function ensureBoot() {
     if (bootCache) return bootCache;
-    bootCache = await modApi('bootstrap', {});
-    sessionUser = bootCache.user;
-    sessionSchool = bootCache.school;
-    return bootCache;
+    try {
+      bootCache = await modApi('bootstrap', {});
+      sessionUser = bootCache.user;
+      sessionSchool = bootCache.school;
+      return bootCache;
+    } catch (err) {
+      bootCache = null;
+      throw err;
+    }
+  }
+
+  function renderModalError(body, err, retryFn, fallbackText = 'Could not load this view.') {
+    if (!body) return;
+    const msg = (err && err.message) ? err.message : fallbackText;
+    body.innerHTML = `<div class="v2-empty"><strong>Unable to load data</strong><p style="margin:8px 0 14px">${esc(msg)}</p>${retryFn ? '<button type="button" class="v2-pill-btn primary" id="v2-modal-retry">Try again</button>' : ''}</div>`;
+    if (retryFn) {
+      body.querySelector('#v2-modal-retry')?.addEventListener('click', () => {
+        body.innerHTML = '<div class="v2-empty">Retrying…</div>';
+        retryFn();
+      });
+    }
   }
 
   function closeOverlay() {
@@ -58,12 +75,15 @@
   // ============================================================
   async function openTodayDashboard() {
     const body = openOverlay('Today Dashboard', 'Only live tasks that still need your attention appear here. Completed tasks disappear automatically.', '<div class="v2-empty">Loading live action queue…</div>');
-    try {
-      const data = await v2('today_dashboard', {});
-      renderTodayDashboard(body, data);
-    } catch (e) {
-      body.innerHTML = `<div class="v2-empty">${esc(e.message || 'Could not load Today dashboard.')}</div>`;
+    async function load() {
+      try {
+        const data = await v2('today_dashboard', {});
+        renderTodayDashboard(body, data);
+      } catch (e) {
+        renderModalError(body, e, load, 'Could not load Today dashboard.');
+      }
     }
+    await load();
   }
 
   function renderTodayDashboard(body, data) {
@@ -577,7 +597,9 @@
   // 5. ATTENDANCE 2.0 (Section 4)
   // ============================================================
   async function openAttendance2(initialClassId) {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load class list. Please retry.', 'error'); return; }
     const classes = boot.classes || [];
     if (!classes.length) { toast('No classes assigned to your account yet.', 'error'); return; }
     let selectedClass = initialClassId || window.Arix.getContext('class_id', classes[0].id);
@@ -625,23 +647,27 @@
 
     async function loadRoster() {
       window.Arix.rememberContext('class_id', selectedClass);
-      const res = await v2('attendance_2_load', { classId: selectedClass, date: selectedDate, periodLabel: mode === 'period' ? periodLabel : undefined });
-      roster = res.roster || [];
-      alreadySaved = Boolean(res.alreadySaved);
-      isPastDate = Boolean(res.isPastDate);
-      activeRowIdx = 0;
-      draftRestored = false;
-      const savedDraft = window.Arix?.loadDraft?.(draftKey());
-      if (Array.isArray(savedDraft) && savedDraft.length && !alreadySaved) {
-        const dMap = new Map(savedDraft.map(x => [x.studentId, x]));
-        let applied = 0;
-        roster.forEach(r => {
-          const d = dMap.get(r.studentId);
-          if (d && d.status) { r.status = d.status; if (d.remarks) r.remarks = d.remarks; applied++; }
-        });
-        if (applied > 0) draftRestored = true;
+      try {
+        const res = await v2('attendance_2_load', { classId: selectedClass, date: selectedDate, periodLabel: mode === 'period' ? periodLabel : undefined });
+        roster = res.roster || [];
+        alreadySaved = Boolean(res.alreadySaved);
+        isPastDate = Boolean(res.isPastDate);
+        activeRowIdx = 0;
+        draftRestored = false;
+        const savedDraft = window.Arix?.loadDraft?.(draftKey());
+        if (Array.isArray(savedDraft) && savedDraft.length && !alreadySaved) {
+          const dMap = new Map(savedDraft.map(x => [x.studentId, x]));
+          let applied = 0;
+          roster.forEach(r => {
+            const d = dMap.get(r.studentId);
+            if (d && d.status) { r.status = d.status; if (d.remarks) r.remarks = d.remarks; applied++; }
+          });
+          if (applied > 0) draftRestored = true;
+        }
+        paint();
+      } catch (err) {
+        renderModalError(body, err, loadRoster, 'Could not load class attendance roster.');
       }
-      paint();
     }
 
     function tallyCounts() {
@@ -764,7 +790,13 @@
   async function openMonthlyAttendanceReport(classId, month) {
     const body = openOverlay('Monthly Attendance Report', 'Auto-calculated percentages and repeated-absence detection.', '<div class="v2-empty">Loading monthly report…</div>');
     async function load(m) {
-      const res = await v2('attendance_2_monthly_report', { classId, month: m });
+      let res;
+      try {
+        res = await v2('attendance_2_monthly_report', { classId, month: m });
+      } catch (err) {
+        renderModalError(body, err, () => load(m), 'Could not load monthly attendance report.');
+        return;
+      }
       const rows = res.summary || [];
       body.innerHTML = `
         <div class="v2-toolbar">
@@ -789,7 +821,9 @@
   // 6. ADVANCED GRADEBOOK 2.0 (Section 5.1)
   // ============================================================
   async function openGradebook2(initialClassId) {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load classes for Gradebook. Please retry.', 'error'); return; }
     const classes = boot.classes || [];
     if (!classes.length) { toast('No classes available.', 'error'); return; }
     let selectedClass = initialClassId || window.Arix.getContext('class_id', classes[0].id);
@@ -814,9 +848,13 @@
 
     async function load() {
       window.Arix.rememberContext('class_id', selectedClass);
-      gb = await v2('gradebook_load', { classId: selectedClass });
-      dirty.clear();
-      paint();
+      try {
+        gb = await v2('gradebook_load', { classId: selectedClass });
+        dirty.clear();
+        paint();
+      } catch (err) {
+        renderModalError(body, err, load, 'Could not load gradebook for this class.');
+      }
     }
 
     function paint() {
@@ -1026,7 +1064,9 @@
   // 9. ACADEMIC YEAR ROLLOVER ASSISTANT (Section 7.3)
   // ============================================================
   async function openRolloverAssistant() {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load classes for Rollover. Please retry.', 'error'); return; }
     const classes = boot.classes || [];
     if (!classes.length) { toast('Create classes first.', 'error'); return; }
     let fromClassId = classes[0].id;
@@ -1035,8 +1075,12 @@
     const body = openOverlay('Academic Year Rollover Assistant', 'Review eligible, graduating, and manual-review students before promoting. Historical marks & attendance are preserved.', '<div class="v2-empty">Loading class roster…</div>');
 
     async function load() {
-      preview = await v2('rollover_preview', { fromClassId });
-      paint();
+      try {
+        preview = await v2('rollover_preview', { fromClassId });
+        paint();
+      } catch (err) {
+        renderModalError(body, err, load, 'Could not load rollover preview.');
+      }
     }
     function paint() {
       const students = preview?.students || [];
@@ -1228,7 +1272,13 @@
     let month = todayStr().slice(0, 7);
     const body = openOverlay('Unified School Calendar', 'Exams, holidays, homework deadlines, fee due dates, meetings & events scoped to your role.', '<div class="v2-empty">Loading calendar…</div>');
     async function load() {
-      const res = await v2('unified_calendar', { month });
+      let res;
+      try {
+        res = await v2('unified_calendar', { month });
+      } catch (err) {
+        renderModalError(body, err, load, 'Could not load school calendar.');
+        return;
+      }
       const items = res.items || [];
       body.innerHTML = `
         <div class="v2-toolbar">
@@ -1249,7 +1299,9 @@
   // 12. CERTIFICATE GENERATOR (Section 8.5 — Auto-Number + Autofill + PDF)
   // ============================================================
   async function openCertificateGenerator(preselectedStudentId = '') {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load students for Certificate Studio. Please retry.', 'error'); return; }
     const students = boot.students || [];
     const body = openOverlay('Certificate Studio', 'Auto-numbered official certificates with automatic student autofill and print-ready PDF.', `
       <div class="v2-toolbar">
@@ -1274,12 +1326,16 @@
     async function refreshAuto() {
       const sid = body.querySelector('#v2-cert-student').value;
       if (!sid) return;
-      const r = await v2('certificate_next_number', { studentId: sid });
-      info = r.studentInfo;
-      body.querySelector('#v2-cert-no').value = r.certificateNumber;
-      const ctype = body.querySelector('#v2-cert-type').value;
-      if (info) {
-        body.querySelector('#v2-cert-body').value = `This is to certify that ${info.fullName} (Student ID: ${info.loginId}${info.rollNo ? ', Roll No: ' + info.rollNo : ''}) is a bonafide student of ${info.className} at ${info.schoolName}. This ${ctype} is issued on ${r.issueDate} from official school records.`;
+      try {
+        const r = await v2('certificate_next_number', { studentId: sid });
+        info = r.studentInfo;
+        body.querySelector('#v2-cert-no').value = r.certificateNumber;
+        const ctype = body.querySelector('#v2-cert-type').value;
+        if (info) {
+          body.querySelector('#v2-cert-body').value = `This is to certify that ${info.fullName} (Student ID: ${info.loginId}${info.rollNo ? ', Roll No: ' + info.rollNo : ''}) is a bonafide student of ${info.className} at ${info.schoolName}. This ${ctype} is issued on ${r.issueDate} from official school records.`;
+        }
+      } catch (err) {
+        toast(err?.message || 'Could not generate certificate number. Please retry.', 'error');
       }
     }
     body.querySelector('#v2-cert-student').addEventListener('change', refreshAuto);
@@ -1424,7 +1480,8 @@
   }
 
   async function openNotificationPrefs() {
-    await ensureBoot();
+    try { await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load notification settings. Please retry.', 'error'); return; }
     const res = await modApi('list', { module: 'notification_preferences', limit: 1 }).catch(() => ({ records: [] }));
     const existing = (res.records || [])[0] || null;
     const d = existing?.data || { important_alerts: true, routine_updates: true, digest_frequency: 'instant', reminder_frequency: 'all' };
@@ -1532,7 +1589,9 @@
   // 13B. CONTEXTUAL STUDENT EDIT & BULK OPERATIONS STUDIO (Sections 2.4 & 3.3)
   // ============================================================
   async function openQuickStudentEdit(student) {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load classes. Please retry.', 'error'); return; }
     const classes = boot.classes || [];
     const body = openOverlay(`Update Student: ${student.fullName}`, 'Change class, roll number, or account status directly without leaving the profile.', `
       <form id="v2-qse-form" class="v2-list">
@@ -1563,7 +1622,9 @@
   }
 
   async function openBulkOperations() {
-    const boot = await ensureBoot();
+    let boot;
+    try { boot = await ensureBoot(); }
+    catch (err) { toast(err?.message || 'Could not load bulk actions. Please retry.', 'error'); return; }
     const classes = boot.classes || [];
     const students = boot.students || [];
     const staff = boot.staff || [];
@@ -1672,16 +1733,16 @@
     bar.setAttribute('aria-label', 'ArixSchool 2.0 Speed-First Controls');
 
     const leftButtons = [
-      `<button type="button" class="v2-pill-btn primary" id="v2-bar-today">☀ Today</button>`,
-      `<button type="button" class="v2-pill-btn" id="v2-bar-cmd">🔍 Search <span class="v2-kbd">Ctrl+K</span></button>`,
+      `<button type="button" class="v2-pill-btn primary" id="v2-bar-today">Today</button>`,
+      `<button type="button" class="v2-pill-btn" id="v2-bar-cmd">Search <span class="v2-kbd">Ctrl+K</span></button>`,
       `<button type="button" class="v2-pill-btn accent" id="v2-bar-create">＋ New</button>`
     ];
     if (role === 'principal' || role === 'teacher') {
-      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-att">✓ Attendance</button>`);
-      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-gb">▦ Marks</button>`);
+      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-att">Attendance</button>`);
+      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-gb">Marks</button>`);
     }
     if (['principal', 'hr_manager', 'accountant', 'admissions_officer'].includes(role)) {
-      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-approvals">✓ Approvals</button>`);
+      leftButtons.push(`<button type="button" class="v2-pill-btn" id="v2-bar-approvals">Approvals</button>`);
     }
 
     const moreItems = [
@@ -1717,6 +1778,7 @@
           </div>
         </div>
       </div>`;
+    document.body.classList.add('has-v2-bar');
     document.body.prepend(bar);
 
     window.addEventListener('arix:connectivity', e => {

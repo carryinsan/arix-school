@@ -71,6 +71,7 @@
   function f(name,label,type='text',required=false,placeholder='',extra={}){return {name,label,type,required,placeholder,...extra};}
 
   async function api(action,data={}){
+    if(window.Arix&&typeof window.Arix.modules==='function'){return window.Arix.modules(action,data);}
     let response;const ctrl=typeof AbortController==='function'?new AbortController():null;const tm=ctrl?setTimeout(()=>ctrl.abort(),28000):null;try{response=await fetch(API,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({action,...data}),...(ctrl?{signal:ctrl.signal}:{})});}catch(err){if(err&&err.name==='AbortError')throw new Error('The request timed out. Check your connection and retry.');throw new Error('Network connection failed. Check your connection and retry.');}finally{if(tm)clearTimeout(tm);}
     let result={};try{result=await response.json();}catch{}
     if(!response.ok||result.ok===false){const e=new Error(result.error||'Request failed. Please retry.');e.status=response.status;e.code=result.code;throw e;}return result;

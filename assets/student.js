@@ -24,13 +24,19 @@
       if (x.user.role !== 'student') { goRole(x.user.role); return; }
       me = x.user; school = x.school;
       await shell();
-    } catch {
-      loginScreen();
+    } catch (err) {
+      if (me) {
+        app.innerHTML = `<main class="auth-wrap"><section class="card auth-card"><div class="eyebrow">STUDENT &amp; FAMILY</div><h1>Could not finish loading</h1><p>${Arix.esc(err?.message || 'Please retry opening your progress workspace.')}</p><div class="form-actions"><button class="btn" id="student-retry">Try again</button><button class="btn secondary" id="student-signout">Sign out</button></div></section></main>`;
+        document.getElementById('student-retry')?.addEventListener('click', () => shell().catch(e => Arix.toast(e?.message || 'Retry failed.', 'error')));
+        document.getElementById('student-signout')?.addEventListener('click', Arix.signOut);
+      } else {
+        loginScreen();
+      }
     }
   }
 
   function loginScreen() {
-    app.innerHTML = `<header class="topbar"><a class="brand" href="/school.html"><span class="brand-mark">A</span><span>ArixSchool<small>Student &amp; family</small></span></a><a class="btn secondary small-btn" href="/school.html">Choose role</a></header>
+    app.innerHTML = `<header class="topbar"><a class="brand" href="${document.documentElement.classList.contains('is-mobile-shell')?'/mschool.html?choose=1':'/school.html?choose=1'}"><span class="brand-mark">A</span><span>ArixSchool<small>Student &amp; family</small></span></a><a class="btn secondary small-btn" href="${document.documentElement.classList.contains('is-mobile-shell')?'/mschool.html?choose=1':'/school.html?choose=1'}">Switch role</a></header>
       <main class="auth-wrap"><div class="card auth-card" style="max-width:520px">
         <div class="eyebrow">STUDENT &amp; FAMILY ACCESS</div>
         <h1 style="font-size:31px">Your learning, in view.</h1>

@@ -15,13 +15,20 @@
       me = x.user; school = x.school;
       await renderWorkspace();
     } catch (error) {
-      loginScreen(error?.status === 401 ? '' : error?.message || 'Could not open the family workspace.');
+      if (me) {
+        app.dataset.ready = '1';
+        app.innerHTML = `<main class="auth-wrap"><section class="card auth-card"><div class="eyebrow">FAMILY ACCESS</div><h1>Could not finish loading</h1><p>${esc(error?.message || 'Please retry opening your family workspace.')}</p><div class="form-actions"><button class="btn" id="parent-retry">Try again</button><button class="btn secondary" id="parent-signout">Sign out</button></div></section></main>`;
+        document.getElementById('parent-retry')?.addEventListener('click', () => renderWorkspace().catch(e => Arix.toast(e?.message || 'Retry failed.', 'error')));
+        document.getElementById('parent-signout')?.addEventListener('click', Arix.signOut);
+      } else {
+        loginScreen(error?.status === 401 ? '' : error?.message || 'Could not open the family workspace.');
+      }
     }
   }
 
   function loginScreen(notice = '') {
     app.dataset.ready = '1';
-    app.innerHTML = `<header class="topbar"><a class="brand" href="/school.html"><span class="brand-mark">A</span><span>ArixSchool<small>Parent &amp; family</small></span></a><a class="btn secondary small-btn" href="/school.html">Choose workspace</a></header>
+    app.innerHTML = `<header class="topbar"><a class="brand" href="${document.documentElement.classList.contains('is-mobile-shell')?'/mschool.html?choose=1':'/school.html?choose=1'}"><span class="brand-mark">A</span><span>ArixSchool<small>Parent &amp; family</small></span></a><a class="btn secondary small-btn" href="${document.documentElement.classList.contains('is-mobile-shell')?'/mschool.html?choose=1':'/school.html?choose=1'}">Switch role</a></header>
       <main class="auth-wrap"><section class="card auth-card" style="max-width:520px">
         <div class="eyebrow">FAMILY ACCESS</div>
         <h1 style="font-size:31px">One view for your family.</h1>
@@ -32,7 +39,7 @@
           <div class="field" style="margin-top:14px"><label for="family-password">Password</label><input id="family-password" name="password" type="password" maxlength="128" required autocomplete="current-password" placeholder="Your family password"></div>
           <div class="form-actions"><button type="submit" class="btn">Open family workspace</button></div>
         </form>
-        <p class="small muted" style="margin-top:16px">If you need your login details, contact the school office.</p>
+        <p class="small muted" style="margin-top:16px"><a href="/account-access.html#email-login" style="color:var(--blue);font-weight:600">Sign in with email code</a> · Contact the school office for ID help.</p>
       </section></main>`;
     document.getElementById('family-login').onsubmit = async event => {
       event.preventDefault();
@@ -58,7 +65,7 @@
     children = result.data?.children || [];
     const unread = result.data?.counts?.unreadNotifications || 0;
     app.innerHTML = `<header class="topbar">
-        <a class="brand" href="/school.html"><span class="brand-mark">A</span><span>ArixSchool<small>Parent &amp; family</small></span></a>
+        <a class="brand" href="${document.documentElement.classList.contains('is-mobile-shell')?'/mschool.html?choose=1':'/school.html?choose=1'}"><span class="brand-mark">A</span><span>ArixSchool<small>Parent &amp; family</small></span></a>
         <div class="view-actions">
           <button type="button" class="icon-button notif-bell-btn" id="arix-notif-bell" aria-label="Notifications" title="Notifications">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>

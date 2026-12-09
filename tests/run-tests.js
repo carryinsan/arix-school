@@ -918,6 +918,124 @@ test('15. Visibility helpers and modules/backend endpoints enforce publication &
   assert.equal(typeof require('../api/backend'), 'function');
 });
 
+
+// ============================================================================
+// TEST 16: Real schema columns & missing optional tables resilience
+// ============================================================================
+test('16. Real DB schema columns (name/total_marks/obtained_marks/note) and missing optional tables never throw 500', async () => {
+  const db = createMockDb({
+    schools: [{ id: SCHOOL_ID, name: 'Test School', code: 'TS01' }],
+    school_classes: [{ id: CLASS_10A, school_id: SCHOOL_ID, name: 'Grade 10A', section: 'A', grade_level: '10', active: true }],
+    school_subjects: [{ id: SUBJ_MATH, school_id: SCHOOL_ID, name: 'Mathematics' }],
+    school_users: [
+      { id: PRINCIPAL_ID, school_id: SCHOOL_ID, role: 'principal', full_name: 'Dr. Principal', active: true },
+      { id: TEACHER_A_ID, school_id: SCHOOL_ID, role: 'teacher', full_name: 'Ms. Math', active: true },
+      { id: STUDENT_1_ID, school_id: SCHOOL_ID, role: 'student', full_name: 'Aarav Patel', active: true }
+    ],
+    student_profiles: [{ user_id: STUDENT_1_ID, school_id: SCHOOL_ID, class_id: CLASS_10A, admission_number: 'ADM-001', roll_number: '1' }],
+    teacher_class_assignments: [{ school_id: SCHOOL_ID, teacher_id: TEACHER_A_ID, class_id: CLASS_10A, subject_id: SUBJ_MATH }],
+    assessments: [{ id: ASS_MATH, school_id: SCHOOL_ID, class_id: CLASS_10A, subject_id: SUBJ_MATH, name: 'Midterm Algebra', total_marks: 100, assessment_date: '2026-06-15' }],
+    assessment_scores: [{ id: crypto.randomUUID(), school_id: SCHOOL_ID, assessment_id: ASS_MATH, student_id: STUDENT_1_ID, obtained_marks: 32, is_published: true }],
+    student_remarks: [{ id: crypto.randomUUID(), school_id: SCHOOL_ID, student_id: STUDENT_1_ID, note: 'Needs extra practice in geometry', created_at: '2026-06-10T08:00:00Z' }]
+  });
+
+  // Wrap db.from to simulate missing optional module tables (PostgreSQL 42P01)
+  const missingTables = new Set(['school_module_records', 'fee_invoices', 'fee_payments', 'library_books', 'library_loans', 'period_attendance', 'audit_events']);
+  const origFrom = db.from.bind(db);
+  const resilientDb = {
+    ...db,
+    from(tableName) {
+      if (missingTables.has(tableName)) {
+        const failRes = { data: null, error: { code: '42P01', message: `relation "${tableName}" does not exist` } };
+        const q = {
+          select() { return q; }, eq() { return q; }, neq() { return q; }, in() { return q; },
+          is() { return q; }, not() { return q; }, lt() { return q; }, lte() { return q; },
+          gt() { return q; }, gte() { return q; }, ilike() { return q; }, or() { return q; },
+          order() { return q; }, limit() { return q; }, range() { return q; },
+          single() { return q; }, maybeSingle() { return q; },
+          then(resolve) { return Promise.resolve(failRes).then(resolve); }
+        };
+        return q;
+      }
+      return origFrom(tableName);
+    }
+  };
+
+  // Principal todayDashboard must succeed using real columns (name, total_marks, obtained_marks)
+  const pDash = await v2Internals.todayDashboard(resilientDb, PRINCIPAL);
+  assert.equal(pDash.ok, true);
+  assert.equal(pDash.role, 'principal');
+
+  // Teacher todayDashboard must succeed even when optional tables are absent
+  const tDash = await v2Internals.todayDashboard(resilientDb, TEACHER_A);
+  assert.equal(tDash.ok, true);
+  assert.equal(tDash.role, 'teacher');
+
+  // studentProfile360 must map student_remarks.note -> remark_text without crashing
+  const profile = await v2Internals.studentProfile360(resilientDb, PRINCIPAL, { studentId: STUDENT_1_ID });
+  assert.equal(profile.ok, true);
+  assert.equal(profile.remarks.length, 1);
+  assert.equal(profile.remarks[0].remark_text, 'Needs extra practice in geometry');
+
+  // unifiedCalendar must map assessments.name -> title & assessments.total_marks -> max_marks
+  const cal = await v2Internals.unifiedCalendar(resilientDb, PRINCIPAL, { month: '2026-06' });
+  assert.equal(cal.ok, true);
+  const examEvent = cal.items.find(e => e.type === 'exam');
+  assert.ok(examEvent);
+  assert.equal(examEvent.title, 'Midterm Algebra');
+
+  // globalSearch must succeed cleanly when optional tables are missing
+  const search = await v2Internals.globalSearch(resilientDb, PRINCIPAL, { query: 'Aarav' });
+  assert.equal(search.ok, true);
+  assert.ok(search.results.some(r => r.id === STUDENT_1_ID));
+});
+
+// ============================================================================
+// TEST 17: Chunked .in() batching for large rosters (>100 students) in Gradebook
+// ============================================================================
+test('17. gradebookLoad chunks large .in() queries to <=80 IDs per batch and handles missing module table', async () => {
+  const users = [
+    { id: TEACHER_A_ID, school_id: SCHOOL_ID, role: 'teacher', full_name: 'Ms. Math', active: true }
+  ];
+  const profiles = [];
+  const scores = [];
+  for (let i = 1; i <= 125; i++) {
+    const sid = crypto.randomUUID();
+    users.push({ id: sid, school_id: SCHOOL_ID, role: 'student', full_name: `Student ${i}`, active: true });
+    profiles.push({ user_id: sid, school_id: SCHOOL_ID, class_id: CLASS_10A, roll_number: String(i), admission_number: `A${i}` });
+    scores.push({ id: crypto.randomUUID(), school_id: SCHOOL_ID, assessment_id: ASS_MATH, student_id: sid, obtained_marks: 75, is_published: true });
+  }
+  const db = createMockDb({
+    school_classes: [{ id: CLASS_10A, school_id: SCHOOL_ID, name: 'Grade 10A', section: 'A', active: true }],
+    school_subjects: [{ id: SUBJ_MATH, school_id: SCHOOL_ID, name: 'Mathematics' }],
+    school_users: users,
+    student_profiles: profiles,
+    teacher_class_assignments: [{ school_id: SCHOOL_ID, teacher_id: TEACHER_A_ID, class_id: CLASS_10A, subject_id: SUBJ_MATH }],
+    assessments: [{ id: ASS_MATH, school_id: SCHOOL_ID, class_id: CLASS_10A, subject_id: SUBJ_MATH, name: 'Unit 1', total_marks: 100, assessment_date: '2026-06-15' }],
+    assessment_scores: scores
+  });
+
+  let maxInSize = 0;
+  const origFrom = db.from.bind(db);
+  const trackedDb = {
+    ...db,
+    from(tableName) {
+      const q = origFrom(tableName);
+      const origIn = q.in.bind(q);
+      q.in = function (col, vals) {
+        if (Array.isArray(vals) && vals.length > maxInSize) maxInSize = vals.length;
+        return origIn(col, vals);
+      };
+      return q;
+    }
+  };
+
+  const gb = await v2Internals.gradebookLoad(trackedDb, TEACHER_A, { classId: CLASS_10A });
+  assert.equal(gb.ok, true);
+  assert.equal(gb.students.length, 125);
+  assert.ok(maxInSize > 0 && maxInSize <= 80, `Expected max .in() batch <= 80, got ${maxInSize}`);
+});
+
 // ============================================================================
 // Runner
 // ============================================================================

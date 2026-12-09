@@ -56,6 +56,7 @@
           </button>`
         : '';
 
+      const ic = k => (Arix.icon ? Arix.icon(k) : Arix.esc(k));
       const primaryTabs = items.filter(it => it.id !== 'settings').slice(0, 3);
       const isStaff = role === 'principal' || role === 'teacher';
 
@@ -79,25 +80,26 @@
             </div>
             <div class="nav-label">Quick Tools</div>
             <nav class="side-nav" style="margin-bottom:10px">
-              <button type="button" class="nav-btn" data-mobile-v2="today"><span class="nav-icon">☀</span><span class="nav-text">Today's Tasks</span></button>
-              <button type="button" class="nav-btn" data-mobile-v2="search"><span class="nav-icon">🔍</span><span class="nav-text">Search &amp; Actions</span></button>
-              ${isStaff ? `<button type="button" class="nav-btn" data-mobile-v2="attendance"><span class="nav-icon">✓</span><span class="nav-text">Fast Attendance</span></button>` : ''}
-              ${isStaff ? `<button type="button" class="nav-btn" data-mobile-v2="gradebook"><span class="nav-icon">▦</span><span class="nav-text">Marks &amp; Gradebook</span></button>` : ''}
-              ${role === 'principal' ? `<button type="button" class="nav-btn" data-mobile-v2="approvals"><span class="nav-icon">✓</span><span class="nav-text">Approvals</span></button>` : ''}
-              <button type="button" class="nav-btn" data-mobile-v2="calendar"><span class="nav-icon">◷</span><span class="nav-text">School Calendar</span></button>
+              <button type="button" class="nav-btn" data-mobile-v2="today"><span class="nav-icon">${ic("today")}</span><span class="nav-text">Today's Tasks</span></button>
+              <button type="button" class="nav-btn" data-mobile-v2="create"><span class="nav-icon">＋</span><span class="nav-text">Quick Create</span></button>
+              <button type="button" class="nav-btn" data-mobile-v2="search"><span class="nav-icon">${ic("search")}</span><span class="nav-text">Search &amp; Actions</span></button>
+              ${isStaff ? `<button type="button" class="nav-btn" data-mobile-v2="attendance"><span class="nav-icon">${ic("attendance")}</span><span class="nav-text">Fast Attendance</span></button>` : ''}
+              ${isStaff ? `<button type="button" class="nav-btn" data-mobile-v2="gradebook"><span class="nav-icon">${ic("classes")}</span><span class="nav-text">Marks &amp; Gradebook</span></button>` : ''}
+              ${role === 'principal' ? `<button type="button" class="nav-btn" data-mobile-v2="approvals"><span class="nav-icon">${ic("attendance")}</span><span class="nav-text">Approvals</span></button>` : ''}
+              <button type="button" class="nav-btn" data-mobile-v2="calendar"><span class="nav-icon">${ic("calendar")}</span><span class="nav-text">School Calendar</span></button>
             </nav>
             <div class="nav-label">Workspace</div>
             <nav class="side-nav">
               ${items.filter(it => it.id !== 'settings').map(item => `
                 <button type="button" class="nav-btn ${item.id === params.active ? 'active' : ''}" data-nav="${Arix.esc(item.id)}">
-                  <span class="nav-icon">${item.icon}</span>
+                  <span class="nav-icon">${ic(item.icon || item.id)}</span>
                   <span class="nav-text">${Arix.esc(item.label)}</span>
                 </button>
               `).join('')}
             </nav>
             <div class="drawer-foot">
               <button type="button" class="nav-btn ${params.active === 'settings' ? 'active' : ''}" data-nav="settings">
-                <span class="nav-icon">⚙</span>
+                <span class="nav-icon">${ic("settings")}</span>
                 <span class="nav-text">Account &amp; Settings</span>
               </button>
             </div>
@@ -116,7 +118,6 @@
                 <button type="button" class="mobile-icon-pill" data-mobile-v2="search" aria-label="Search school">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 </button>
-                <button type="button" class="mobile-icon-pill primary" data-mobile-v2="create" aria-label="Quick create">＋</button>
                 ${bellBtn}
                 <button type="button" class="mobile-avatar-btn" data-nav="settings" aria-label="Account and settings">
                   <div class="avatar">${Arix.esc(initials)}</div>
@@ -129,17 +130,17 @@
 
           <nav class="mobile-bottom-nav" aria-label="Quick navigation">
             <button type="button" class="mnav-btn" data-mobile-v2="today">
-              <span class="mnav-icon">☀</span>
+              <span class="mnav-icon">${ic("today")}</span>
               <span class="mnav-label">Today</span>
             </button>
             ${primaryTabs.map(item => `
               <button type="button" class="mnav-btn ${item.id === params.active ? 'active' : ''}" data-nav="${Arix.esc(item.id)}">
-                <span class="mnav-icon">${item.icon}</span>
+                <span class="mnav-icon">${ic(item.icon || item.id)}</span>
                 <span class="mnav-label">${Arix.esc(item.label)}</span>
               </button>
             `).join('')}
             <button type="button" class="mnav-btn" data-mobile-action="toggle" aria-label="More options">
-              <span class="mnav-icon">☰</span>
+              <span class="mnav-icon">${ic("menu")}</span>
               <span class="mnav-label">More</span>
             </button>
           </nav>
@@ -198,7 +199,8 @@
           <button type="button" class="hub-tile" data-mobile-v2="prefs" style="text-align:left;cursor:pointer"><strong>Alert Settings</strong><span>Notifications &amp; digests</span></button>
           <a class="hub-tile" href="/enterprise.html"><strong>All Modules</strong><span>School operations hub</span></a>
           <a class="hub-tile" href="/account-access.html"><strong>Security</strong><span>Email &amp; sign-in access</span></a>
-          <a class="hub-tile" href="/mschool.html"><strong>Switch Role</strong><span>Mobile role chooser</span></a>
+          <a class="hub-tile" href="/mschool.html?choose=1"><strong>Switch Role</strong><span>Change your role</span></a>
+          <a class="hub-tile" href="/index.html?choose=1"><strong>Switch Device</strong><span>Desktop or mobile</span></a>
         </div>
       </section>
       <section class="card" style="margin-top:14px;display:grid;gap:10px">

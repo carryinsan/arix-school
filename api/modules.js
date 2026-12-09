@@ -185,6 +185,16 @@ async function qRows(q, label) {
   if (error) { console.error(`[ArixSchool modules] ${label}:`, error.code || error.message); throw new Error(`${label} failed`); }
   return data || [];
 }
+async function qRowsInChunks(buildQuery, rawIds, label, chunkSize = 80) {
+  const ids = [...new Set((rawIds || []).filter(Boolean))];
+  if (!ids.length) return [];
+  if (ids.length <= chunkSize) return qRows(buildQuery(ids), label);
+  const batches = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    batches.push(qRows(buildQuery(ids.slice(i, i + chunkSize)), label));
+  }
+  return (await Promise.all(batches)).flat();
+}
 async function qOne(q, label) {
   const { data, error } = await q;
   if (error) { console.error(`[ArixSchool modules] ${label}:`, error.code || error.message); throw new Error(`${label} failed`); }
@@ -1141,7 +1151,7 @@ async function periodAttendanceSave(db, user, body) {
 
 async function bootstrap(db, user) {
   const schema = ROLE_MODULES[user.role] || [];
-  const school = await qOne(db.from('schools').select('id,name,school_code').eq('id', user.school_id).single(), 'school profile');
+  const school = await qOne(db.from('schools').select('id,name,school_code').eq('id', user.school_id).maybeSingle(), 'school profile');
   const [classes, students] = await Promise.all([
     qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).order('name').limit(1000), 'classes'),
     ['principal', 'teacher', 'librarian', 'accountant', 'admissions_officer', 'transport_manager', 'staff'].includes(user.role)
@@ -1164,7 +1174,7 @@ async function bootstrap(db, user) {
     filteredStudents = [];
   }
   const studentIds = filteredStudents.map(x => x.user_id);
-  const names = studentIds.length ? await qRows(db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).eq('role', 'student').in('id', studentIds).limit(1000), 'student names') : [];
+  const names = await qRowsInChunks(chunk => db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).eq('role', 'student').in('id', chunk).limit(200), studentIds, 'student names');
   const nm = new Map(names.map(x => [x.id, x]));
   const canSeeStaff = ['principal', 'teacher', 'hr_manager', 'admissions_officer', 'transport_manager', 'accountant', 'librarian', 'staff'].includes(user.role);
   const canSeeBooks = ['principal', 'librarian', 'student', 'parent'].includes(user.role);

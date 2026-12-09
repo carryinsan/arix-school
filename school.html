@@ -1,65 +1,78 @@
-
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f5f7fb">
+  <meta name="theme-color" content="#f8fafc">
   <meta name="description" content="ArixSchool — a calm, secure home for school records, student progress and analytics.">
-  <title>ArixSchool · Your school, in sync</title>
+  <title>ArixSchool · Choose your role</title>
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/access-shortcut.css">
+  <script defer src="/assets/prefs.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/school.html">
+    <a class="brand" href="/school.html?choose=1">
       <span class="brand-mark">A</span>
-      <span>ArixSchool<small>School workspace</small></span>
+      <span>ArixSchool<small>Desktop workspace</small></span>
     </a>
-    <span class="pill">One calm place for school life</span>
+    <div class="top-actions">
+      <a class="btn secondary small-btn" href="/index.html?choose=1">Switch device</a>
+    </div>
   </header>
 
   <main class="hero">
     <div class="hero-grid">
       <section>
-        <div class="hero-kicker">A BETTER SCHOOL DAY STARTS HERE</div>
-        <h1>Good records.<br>Clear progress.<br><em>Less school-day stress.</em></h1>
-        <p class="hero-copy">A thoughtful workspace for school leaders, teachers, students and families — bringing attendance, assessments, remarks and progress into one organised place.</p>
-        <h2 style="font-size:17px;margin-bottom:15px">Who are you?</h2>
-        <p class="small" style="margin-bottom:19px">Choose your workspace to continue.</p>
+        <div class="hero-kicker">UNIFIED SCHOOL WORKSPACE</div>
+        <h1>Clear records.<br>Calm school days.<br><em>Built for everyone.</em></h1>
+        <p class="hero-copy">Attendance, marks, report cards, and family updates in one clean place. Choose your role once — we’ll open it automatically next time.</p>
+
+        <div id="pref-saved-banner" class="notice" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:12px" hidden>
+          <span data-pref-summary></span>
+          <button type="button" class="btn secondary small-btn" data-pref-clear>Reset preference</button>
+        </div>
 
         <div class="role-list">
-          <a class="role-card" href="/principal.html">
-            <div class="role-symbol" aria-hidden="true">P</div>
-            <div><h3>Principal</h3><p>Manage your school, classes, staff and school-wide insights.</p></div>
-            <div class="role-arrow" aria-hidden="true">›</div>
-          </a>
-          <a class="role-card" href="/teacher.html">
-            <div class="role-symbol" style="background:#e8faf1;color:#16855b" aria-hidden="true">T</div>
-            <div><h3>Teacher</h3><p>Keep class records, attendance and assessments in one flow.</p></div>
-            <div class="role-arrow" aria-hidden="true">›</div>
-          </a>
-          <a class="role-card" href="/student.html">
-            <div class="role-symbol" style="background:#fff4de;color:#a56b13" aria-hidden="true">S</div>
-            <div><h3>Student</h3><p>Follow attendance, subject marks and learning progress.</p></div>
-            <div class="role-arrow" aria-hidden="true">›</div>
-          </a>
-          <a class="role-card" href="/parent.html">
-            <div class="role-symbol" style="background:#f0eaff;color:#7044c4" aria-hidden="true">F</div>
-            <div><h3>Parent / family</h3><p>View every linked child from one family account.</p></div>
-            <div class="role-arrow" aria-hidden="true">›</div>
-          </a>
-          <a class="role-card" href="/account-access.html#email-login" aria-label="Staff sign in with registered email">
-            <div class="role-symbol" style="background:#e9f1ff;color:#3159b8" aria-hidden="true">W</div>
-            <div>
-              <h3>Staff & school teams</h3>
-              <p>Librarian, fees & finance, transport, HR, admissions and other authorised staff.</p>
-              <p class="small" style="margin-top:7px">Sign in with your registered work email and one-time code.</p>
+          <a class="role-card" href="/principal.html" data-pref-role="principal">
+            <div class="role-symbol" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
             </div>
-            <div class="role-arrow" aria-hidden="true">›</div>
+            <div><h3>Principal</h3><p>Manage classes, staff, students, and school-wide reports.</p></div>
+            <div class="role-arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></div>
+          </a>
+          <a class="role-card" href="/teacher.html" data-pref-role="teacher">
+            <div class="role-symbol" style="background:#ecfdf5;color:#059669" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M9 14l2 2 4-4"/></svg>
+            </div>
+            <div><h3>Teacher</h3><p>Fast daily attendance, marks entry, and student remarks.</p></div>
+            <div class="role-arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></div>
+          </a>
+          <a class="role-card" href="/student.html" data-pref-role="student">
+            <div class="role-symbol" style="background:#fffbeb;color:#d97706" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+            </div>
+            <div><h3>Student</h3><p>Follow your attendance, exam marks, and report cards.</p></div>
+            <div class="role-arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></div>
+          </a>
+          <a class="role-card" href="/parent.html" data-pref-role="parent">
+            <div class="role-symbol" style="background:#f5f3ff;color:#7c3aed" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </div>
+            <div><h3>Parent / Family</h3><p>View every linked child together from one family account.</p></div>
+            <div class="role-arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></div>
+          </a>
+          <a class="role-card" href="/account-access.html#email-login" data-pref-role="staff" aria-label="Staff sign in with registered email">
+            <div class="role-symbol" style="background:#f1f5f9;color:#334155" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+            </div>
+            <div>
+              <h3>Staff &amp; school teams</h3>
+              <p>Librarian, fees, transport, HR, admissions — sign in with your work email.</p>
+            </div>
+            <div class="role-arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></div>
           </a>
         </div>
-        <p style="margin-top:12px"><a class="account-entry-link" href="/account-access.html#email-login">Staff / family email sign-in</a></p>
       </section>
 
       <aside class="hero-art" aria-hidden="true">
@@ -67,23 +80,30 @@
         <div class="orb two"></div>
         <div class="mock-window">
           <div class="mock-header"><span class="mock-dot"></span><span class="mock-dot"></span><span class="mock-dot"></span></div>
-          <div class="mock-title">Learning at a glance</div>
-          <div class="mock-sub">Your school, clearly in view</div>
-          <div class="mock-bars">
-            <div class="mock-bar"><span style="width:84%"></span></div>
-            <div class="mock-bar"><span style="width:71%;opacity:.72"></span></div>
-            <div class="mock-bar"><span style="width:92%;opacity:.52"></span></div>
-          </div>
-          <div class="mock-stat-row">
-            <div class="mock-stat"><b>96%</b><span>Attendance</span></div>
-            <div class="mock-stat"><b>+12%</b><span>Progress</span></div>
-            <div class="mock-stat"><b>1 view</b><span>All organised</span></div>
+          <div class="mock-title">Everything in sync</div>
+          <div class="mock-sub">Designed for clarity across every role</div>
+          <div style="display:grid;gap:10px;margin-top:14px">
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc">
+              <span style="width:8px;height:8px;border-radius:99px;background:#2563eb"></span>
+              <span style="font-weight:700;font-size:12.5px;color:#0f172a">Daily Attendance</span>
+              <span style="margin-left:auto;font-size:11px;color:#64748b">One-tap</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc">
+              <span style="width:8px;height:8px;border-radius:99px;background:#059669"></span>
+              <span style="font-weight:700;font-size:12.5px;color:#0f172a">Marks &amp; Report Cards</span>
+              <span style="margin-left:auto;font-size:11px;color:#64748b">Print-ready</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc">
+              <span style="width:8px;height:8px;border-radius:99px;background:#7c3aed"></span>
+              <span style="font-weight:700;font-size:12.5px;color:#0f172a">Family Updates</span>
+              <span style="margin-left:auto;font-size:11px;color:#64748b">Real-time</span>
+            </div>
           </div>
         </div>
       </aside>
     </div>
   </main>
 
-  <footer class="footer">ArixSchool · A more organised way to help every learner thrive. <a class="account-entry-link" href="/account-access.html#email-login">Staff / family email sign-in</a></footer>
+  <footer class="footer">ArixSchool · Private, role-scoped school workspace. <a class="account-entry-link" href="/account-access.html#email-login">Email sign-in</a></footer>
 </body>
 </html>

@@ -1,15 +1,17 @@
 'use strict';
 
-const SHELL_CACHE = 'arixschool-shell-v2.1';
+const SHELL_CACHE = 'arixschool-shell-v2.3';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/assets/style.css',
   '/assets/mobile.css',
   '/assets/v2.css',
   '/assets/modules.css',
+  '/assets/prefs.js',
   '/assets/client.js',
   '/assets/mobile-shell.js',
   '/assets/v2.js',
+  '/index.html',
   '/mschool.html',
   '/school.html'
 ];

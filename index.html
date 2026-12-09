@@ -1,10 +1,338 @@
-
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f6f7fb"><meta name="description" content="Choose your device to open ArixSchool.">
-<title>ArixSchool · Choose your device</title>
-<style>
-:root{color-scheme:light;--ink:#172238;--muted:#68758b;--line:#e5eaf2;--blue:#345be8;--bg:#f6f7fb}*{box-sizing:border-box}body{margin:0;min-height:100svh;background:radial-gradient(ellipse at 80% 0,#e6ecff 0,transparent 42%),var(--bg);font:16px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);display:grid;place-items:center;padding:24px}.shell{width:min(100%,520px)}.brand{display:flex;align-items:center;gap:12px;font-weight:800;letter-spacing:-.03em;font-size:21px}.mark{display:grid;place-items:center;width:44px;height:44px;border-radius:15px;color:white;background:linear-gradient(135deg,#4268f5,#6e82f8);box-shadow:0 8px 20px #345be833;font-size:23px}.brand small{display:block;color:var(--muted);font-size:12px;font-weight:600;letter-spacing:0}.panel{margin-top:32px;padding:clamp(22px,6vw,34px);border:1px solid #ffffff;background:#ffffffeb;border-radius:27px;box-shadow:0 24px 70px #273c6c12}.eyebrow{font-size:11px;font-weight:800;letter-spacing:.16em;color:var(--blue)}h1{font-size:clamp(30px,7vw,40px);line-height:1.08;letter-spacing:-.05em;margin:12px 0}p{color:var(--muted);margin:0}.choices{display:grid;gap:12px;margin-top:25px}.choice{display:flex;align-items:center;gap:15px;text-align:left;width:100%;padding:17px;border:1px solid var(--line);border-radius:18px;background:white;color:inherit;text-decoration:none;cursor:pointer;transition:transform .15s,border-color .15s,box-shadow .15s}.choice:hover,.choice:focus-visible{border-color:#9aafff;box-shadow:0 8px 22px #345be812;outline:0;transform:translateY(-1px)}.glyph{width:46px;height:46px;display:grid;place-items:center;flex:none;border-radius:15px;background:#edf1ff;color:#345be8;font-size:21px}.choice b{display:block;font-size:16px}.choice small{display:block;color:var(--muted);font-size:13px;margin-top:2px}.arrow{margin-left:auto;color:#8b97aa;font-size:23px}.foot{text-align:center;font-size:12px;margin-top:20px;color:#8490a3}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
-</style>
-</head><body><main class="shell"><div class="brand"><span class="mark">A</span><span>ArixSchool<small style="font-size:12px;color:#68758b;font-weight:600;letter-spacing:0">Your school, in sync</small></span></div><section class="panel"><div class="eyebrow">WELCOME</div><h1>Where are you<br>opening ArixSchool?</h1><p>Choose the device you’re using. We’ll open the workspace that fits your screen.</p><div class="choices"><a class="choice" href="/mschool.html"><span class="glyph">▯</span><span><b>Mobile phone</b><small>Comfortable controls for smaller screens</small></span><span class="arrow">›</span></a><a class="choice" href="/school.html"><span class="glyph">▱</span><span><b>Desktop or laptop</b><small>The full school workspace</small></span><span class="arrow">›</span></a></div></section><div class="foot">Private school records · Secure access</div></main></body></html>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f8fafc">
+  <meta name="description" content="ArixSchool — calm, unified workspace for principals, teachers, students, and families.">
+  <title>ArixSchool · Open your workspace</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap">
+  <script defer src="/assets/prefs.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: rgba(15, 23, 42, 0.08);
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --bg: #f8fafc;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      min-height: 100svh;
+      background:
+        radial-gradient(ellipse 80% 50% at 50% -10%, rgba(37, 99, 235, 0.09), transparent 70%),
+        radial-gradient(ellipse 50% 40% at 90% 100%, rgba(16, 185, 129, 0.06), transparent 65%),
+        var(--bg);
+      font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px));
+      -webkit-font-smoothing: antialiased;
+    }
+    @keyframes revealFallback { to { opacity: 1; } }
+    .shell {
+      width: min(100%, 520px);
+      opacity: 0;
+      animation: revealFallback 0.01s 0.9s forwards;
+      transition: opacity 0.18s ease;
+    }
+    html.chooser-ready .shell { opacity: 1; animation: none; }
+    .topbar-mini {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: "Plus Jakarta Sans", Inter, sans-serif;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-size: 20px;
+      text-decoration: none;
+      color: inherit;
+    }
+    .mark {
+      display: grid;
+      place-items: center;
+      width: 42px;
+      height: 42px;
+      border-radius: 13px;
+      color: #fff;
+      background: linear-gradient(135deg, #2563eb, #4f46e5);
+      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.25);
+      font-size: 19px;
+    }
+    .brand small {
+      display: block;
+      color: var(--muted);
+      font: 500 12px/1.2 Inter, sans-serif;
+      letter-spacing: 0;
+      margin-top: 1px;
+    }
+    .panel {
+      padding: clamp(20px, 5vw, 30px);
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-radius: 24px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 20px 50px -12px rgba(15, 23, 42, 0.09);
+    }
+    .eyebrow {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--blue);
+    }
+    h1 {
+      font-family: "Plus Jakarta Sans", Inter, sans-serif;
+      font-size: clamp(24px, 5.5vw, 30px);
+      font-weight: 800;
+      line-height: 1.15;
+      letter-spacing: -0.04em;
+      margin: 8px 0 6px;
+    }
+    .sub {
+      color: var(--muted);
+      margin: 0;
+      font-size: 14px;
+    }
+    .device-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 20px;
+      padding: 5px;
+      background: #f1f5f9;
+      border-radius: 14px;
+      border: 1px solid rgba(15, 23, 42, 0.05);
+    }
+    .device-btn {
+      flex: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 40px;
+      border: 0;
+      border-radius: 10px;
+      background: transparent;
+      color: var(--muted);
+      font: 600 13.5px/1 Inter, sans-serif;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+    }
+    .device-btn.active {
+      background: #fff;
+      color: var(--ink);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    .device-hint {
+      margin: 8px 2px 0;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .saved-banner {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--blue-soft);
+      border: 1px solid #bfdbfe;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: #1e40af;
+      font-weight: 600;
+    }
+    .saved-banner[hidden] { display: none; }
+    .clear-btn {
+      border: 0;
+      background: #fff;
+      color: #1d4ed8;
+      font: 700 11.5px/1 Inter, sans-serif;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      border: 1px solid #bfdbfe;
+    }
+    .choices {
+      display: grid;
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .choice {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      text-align: left;
+      width: 100%;
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: #fff;
+      color: inherit;
+      text-decoration: none;
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+      min-height: 68px;
+    }
+    .choice:hover, .choice:focus-visible {
+      border-color: #93c5fd;
+      box-shadow: 0 8px 24px -6px rgba(37, 99, 235, 0.14);
+      outline: 0;
+      transform: translateY(-1px);
+    }
+    .glyph {
+      width: 42px;
+      height: 42px;
+      display: grid;
+      place-items: center;
+      flex: none;
+      border-radius: 12px;
+      background: #eff6ff;
+      color: #2563eb;
+    }
+    .glyph.teacher { background: #ecfdf5; color: #059669; }
+    .glyph.student { background: #fffbeb; color: #d97706; }
+    .glyph.parent { background: #f5f3ff; color: #7c3aed; }
+    .choice b {
+      display: block;
+      font-family: "Plus Jakarta Sans", Inter, sans-serif;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .choice small {
+      display: block;
+      color: var(--muted);
+      font-size: 12.5px;
+      margin-top: 2px;
+    }
+    .arrow {
+      margin-left: auto;
+      color: #94a3b8;
+      display: grid;
+      place-items: center;
+    }
+    .staff-link {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 13px;
+      background: #f8fafc;
+      border: 1px solid var(--line);
+      text-decoration: none;
+      color: #334155;
+      font-size: 13px;
+      font-weight: 600;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .staff-link:hover { background: #f1f5f9; border-color: #cbd5e1; }
+    .foot {
+      text-align: center;
+      font-size: 12px;
+      margin-top: 18px;
+      color: #94a3b8;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+      .shell { opacity: 1; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="topbar-mini">
+      <a class="brand" href="/index.html?choose=1">
+        <span class="mark">A</span>
+        <span>ArixSchool<small>School workspace</small></span>
+      </a>
+    </div>
+
+    <section class="panel">
+      <div class="eyebrow">ONE-TIME SETUP</div>
+      <h1>Open your workspace</h1>
+      <p class="sub">Pick your screen and role once — we’ll remember it automatically next time.</p>
+
+      <div class="device-bar" role="group" aria-label="Device layout">
+        <button type="button" class="device-btn" data-pref-device="mobile" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          Mobile
+        </button>
+        <button type="button" class="device-btn" data-pref-device="desktop" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          Desktop
+        </button>
+      </div>
+      <div class="device-hint">
+        <span id="pref-detected-hint">Auto-detected for your screen</span>
+        <span>Saved on this device</span>
+      </div>
+
+      <div id="pref-saved-banner" class="saved-banner" hidden>
+        <span data-pref-summary></span>
+        <button type="button" class="clear-btn" data-pref-clear>Reset</button>
+      </div>
+
+      <div class="choices">
+        <a class="choice" href="/principal.html" data-pref-role="principal">
+          <span class="glyph" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          </span>
+          <span><b>Principal</b><small>Manage classes, staff, students &amp; insights</small></span>
+          <span class="arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </a>
+        <a class="choice" href="/teacher.html" data-pref-role="teacher">
+          <span class="glyph teacher" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M9 14l2 2 4-4"/></svg>
+          </span>
+          <span><b>Teacher</b><small>Daily attendance, marks &amp; student remarks</small></span>
+          <span class="arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </a>
+        <a class="choice" href="/student.html" data-pref-role="student">
+          <span class="glyph student" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+          </span>
+          <span><b>Student</b><small>Attendance, exam marks &amp; report cards</small></span>
+          <span class="arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </a>
+        <a class="choice" href="/parent.html" data-pref-role="parent">
+          <span class="glyph parent" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          </span>
+          <span><b>Parent / Family</b><small>Follow every linked child in one place</small></span>
+          <span class="arrow" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </a>
+      </div>
+
+      <a class="staff-link" href="/account-access.html#email-login" data-pref-role="staff">
+        <span>Staff &amp; school teams · Email sign-in</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+      </a>
+    </section>
+
+    <div class="foot">Private school records · Secure access</div>
+  </main>
+</body>
+</html>
