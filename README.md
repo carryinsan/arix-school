@@ -46,3 +46,10 @@ Run syntax and automated tests locally:
 npm run check
 npm test
 ```
+
+## High-Concurrency & Failsafe Scale Hardening (v2.1.0)
+
+- **Constant-Speed Under Extreme Traffic (`lib/scale-engine.js`)**: Singleton pooled Supabase client with timeout-bounded resilient fetch and automatic jittered backoff for idempotent reads; O(1) memory-capped LRU-TTL caches with **Singleflight request coalescing** across sessions, school metadata, `bootstrap`, `today_dashboard`, and `setup_wizard_status` (eliminating thundering-herd DB storms).
+- **Unbreakable Rate Limiting & Campus-NAT Support**: Atomic Upstash Redis `/pipeline` rate limiting with an adaptive **Circuit Breaker** and O(1) bounded local sliding-window fallback (zero 503 lockouts during Redis blips), `Retry-After` headers on `429` responses, and campus-NAT-safe IP ceilings paired with strict per-user and per-account brute-force limits.
+- **Zero-Bottleneck Database & Cron Operations**: Throttled periodic cleanup of expired sessions/OTP challenges (eliminating concurrent login delete-lock storms), chunked `<=80`-ID PostgREST `.in()` queries, bounded multi-school Cron concurrency with wall-clock timeout budgets, and idempotent scale indexes (`supabase/migrations/20261209_high_concurrency_scale.sql`).
+- **Instant Frontend & Edge Delivery**: Client-side in-flight read coalescing, auto-invalidated short-TTL read cache, `429`/`Retry-After` transparent backoff, proportional notification-poll jitter, CSP-compliant `sw.js` (`v4.0`) with Stale-While-Revalidate for `/assets/*`, and Vercel edge `stale-while-revalidate` headers.

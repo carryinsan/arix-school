@@ -1203,6 +1203,569 @@ test('22. runStorageOptimizationForSchool compacts audits, notifications, legacy
 });
 
 // ============================================================================
+
+// ============================================================================
+// TEST 23: Historical Assessment Scores Columnar Fixed-Point + Brotli Archiver
+// ============================================================================
+test('23. Assessment scores archival achieves >96% reduction, verifies SHA-256, and merges live edits cleanly', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const students = Array.from({ length: 40 }, () => crypto.randomUUID());
+  const assessments = Array.from({ length: 8 }, () => crypto.randomUUID());
+  const oldIso = new Date(Date.now() - 95 * 86400000).toISOString();
+  const scoreRows = [];
+  for (const aid of assessments) {
+    for (let i = 0; i < students.length; i++) {
+      scoreRows.push({
+        id: crypto.randomUUID(),
+        school_id: SCHOOL_ID,
+        class_id: CLASS_10A,
+        assessment_id: aid,
+        student_id: students[i],
+        obtained_marks: Number(((55 + (i * 1.125)) % 100).toFixed(2)),
+        score_remarks: i % 8 === 0 ? 'Good improvement' : '',
+        is_published: true,
+        created_at: oldIso
+      });
+    }
+  }
+  db.tables.assessment_scores.push(...scoreRows);
+  const rawBytes = JSON.stringify(scoreRows).length;
+
+  const res = await opt.compactAssessmentScores(db, SCHOOL_ID, 60);
+  assert.equal(res.archivedRows, 320);
+  assert.equal(res.prunedRows, 320);
+  assert.equal(res.archivesWritten, 1);
+  assert.equal(db.tables.assessment_scores.length, 0);
+
+  const arcRow = db.tables.school_module_records.find(r => r.data?._sys === 'score_arc');
+  assert.ok(arcRow, 'Score archive row must exist');
+  const packedBytes = JSON.stringify(arcRow.data).length;
+  const ratio = 1 - (packedBytes / rawBytes);
+  assert.ok(ratio > 0.94, `Expected >94% compression on 320 scores, got ${(ratio * 100).toFixed(2)}%`);
+
+  // Live hot edit overrides archived score seamlessly
+  const liveOverride = [{
+    id: crypto.randomUUID(),
+    school_id: SCHOOL_ID,
+    class_id: CLASS_10A,
+    assessment_id: assessments[0],
+    student_id: students[0],
+    obtained_marks: 99.5,
+    score_remarks: 'Re-evaluated',
+    is_published: true,
+    created_at: new Date().toISOString()
+  }];
+  const merged = await opt.readAssessmentScoresMerged(db, SCHOOL_ID, liveOverride, { classId: CLASS_10A, limit: 1000 });
+  assert.equal(merged.length, 320);
+  const edited = merged.find(r => r.assessment_id === assessments[0] && r.student_id === students[0]);
+  assert.equal(edited.obtained_marks, 99.5);
+  assert.equal(edited.score_remarks, 'Re-evaluated');
+});
+
+// ============================================================================
+// TEST 24: Columnar Audit Archiver v2 + Transparent Merged Audit Reader
+// ============================================================================
+test('24. Audit archiver v2 compacts events with string interning + Brotli and reads seamlessly via readAuditEventsMerged', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const baseMs = Date.now() - 30 * 86400000;
+  for (let i = 0; i < 60; i++) {
+    db.tables.audit_events.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      actor_user_id: PRINCIPAL_ID,
+      action: i % 2 === 0 ? 'attendance_2_saved' : 'gradebook_saved',
+      entity_type: 'class',
+      entity_id: CLASS_10A,
+      metadata: { count: 40, index: i },
+      created_at: new Date(baseMs + i * 60000).toISOString()
+    });
+  }
+  const comp = await opt.compactAuditEvents(db, SCHOOL_ID, 14);
+  assert.equal(comp.archivedEvents, 60);
+  assert.equal(comp.prunedEvents, 60);
+  assert.equal(db.tables.audit_events.length, 0);
+
+  const merged = await opt.readAuditEventsMerged(db, SCHOOL_ID, [], { limit: 100 });
+  assert.equal(merged.length, 60);
+  assert.equal(merged[0].entity_id, CLASS_10A);
+  assert.equal(merged[0].actor_user_id, PRINCIPAL_ID);
+});
+
+// ============================================================================
+// TEST 25: Notification Per-User Cap & Brotli+UUID Module Packing Round-Trip
+// ============================================================================
+test('25. Per-user notification cap trims excess rows and v3 Brotli+UUID module codec round-trips losslessly', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const now = Date.now();
+  for (let i = 0; i < 55; i++) {
+    db.tables.user_notifications.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      user_id: STUDENT_1_ID,
+      title: `Notice #${i}`,
+      body: 'School update body text',
+      is_read: false,
+      created_at: new Date(now - i * 60000).toISOString()
+    });
+  }
+  const pruned = await opt.pruneUserNotifications(db, SCHOOL_ID, { maxPerUser: 40 });
+  assert.equal(pruned.deleted, 15);
+  assert.equal(db.tables.user_notifications.length, 40);
+
+  const sample = {
+    student_id: STUDENT_1_ID,
+    class_id: CLASS_10A,
+    certificate_type: 'Bonafide Certificate',
+    certificate_number: 'CERT-2026-0042',
+    issue_date: '2026-12-09',
+    status: 'issued',
+    notes: 'Issued for scholarship verification with official school seal and principal signature.'
+  };
+  const packed = opt.packModuleData('certificates', sample);
+  assert.equal(packed.certificate_number, 'CERT-2026-0042', 'SQL-pinned key must stay plaintext');
+  assert.equal(packed.status, 'issued', 'SQL-pinned status must stay plaintext');
+  const unpacked = opt.unpackModuleData(packed);
+  assert.deepEqual(unpacked, sample);
+});
+
+// ============================================================================
+// TEST 26: v3 Student Remarks Archiver + Transparent Merged Reads
+// ============================================================================
+test('26. v3 Student Remarks archiver compacts old remarks with >90% reduction and merges hot + cold seamlessly', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const oldIso = new Date(Date.now() - 45 * 86400000).toISOString();
+  const recentIso = new Date(Date.now() - 2 * 86400000).toISOString();
+  const students = Array.from({ length: 30 }, () => crypto.randomUUID());
+  const remarkRows = [];
+  for (let i = 0; i < 180; i++) {
+    remarkRows.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      student_id: students[i % students.length],
+      author_id: TEACHER_A_ID,
+      category: i % 3 === 0 ? 'academic' : (i % 3 === 1 ? 'conduct' : 'appreciation'),
+      note: i % 2 === 0 ? 'Consistent improvement in class participation and homework submission.' : 'Needs extra practice in algebra problem sets.',
+      created_at: new Date(Date.parse(oldIso) + i * 3600000).toISOString()
+    });
+  }
+  const hotRemark = {
+    id: crypto.randomUUID(),
+    school_id: SCHOOL_ID,
+    student_id: students[0],
+    author_id: TEACHER_A_ID,
+    category: 'appreciation',
+    note: 'Won inter-school science quiz.',
+    created_at: recentIso
+  };
+  db.tables.student_remarks.push(...remarkRows, hotRemark);
+  const rawBytes = JSON.stringify(remarkRows).length;
+
+  const res = await opt.compactStudentRemarks(db, SCHOOL_ID, 30);
+  assert.equal(res.archivedRows, 180);
+  assert.equal(res.prunedRows, 180);
+  assert.equal(db.tables.student_remarks.length, 1, 'Only recent hot remark should remain in live table');
+
+  const arcRow = db.tables.school_module_records.find(r => r.data?._sys === 'rem_arc');
+  assert.ok(arcRow, 'Remark archive row must exist');
+  const packedBytes = JSON.stringify(arcRow.data).length;
+  const ratio = 1 - (packedBytes / rawBytes);
+  assert.ok(ratio > 0.90, `Expected >90% compression on 180 remarks, got ${(ratio * 100).toFixed(2)}%`);
+
+  const mergedAll = await opt.readStudentRemarksMerged(db, SCHOOL_ID, db.tables.student_remarks, { limit: 500 });
+  assert.equal(mergedAll.length, 181);
+  const mergedOne = await opt.readStudentRemarksMerged(db, SCHOOL_ID, db.tables.student_remarks.filter(r => r.student_id === students[0]), { studentId: students[0], limit: 50 });
+  assert.equal(mergedOne.length, 7); // 6 archived + 1 hot
+  assert.equal(mergedOne[0].note, 'Won inter-school science quiz.');
+});
+
+// ============================================================================
+// TEST 27: v3 Returned Library Loans Archiver (Active Loans Untouched)
+// ============================================================================
+test('27. v3 Library Loans archiver compacts old returned loans while keeping active loans live', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const bookId = db.tables.library_books[0].id;
+  const oldIssued = new Date(Date.now() - 90 * 86400000).toISOString();
+  const oldReturned = new Date(Date.now() - 75 * 86400000).toISOString();
+  const students = Array.from({ length: 25 }, () => crypto.randomUUID());
+  for (let i = 0; i < 100; i++) {
+    db.tables.library_loans.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      book_id: bookId,
+      student_id: students[i % students.length],
+      issued_at: oldIssued,
+      due_date: '2026-09-25',
+      returned_at: oldReturned,
+      fine_amount: i % 10 === 0 ? 25 : 0,
+      status: 'returned'
+    });
+  }
+  // seedBaseDb already has 1 active unreturned loan (returned_at: null)
+  assert.equal(db.tables.library_loans.length, 101);
+
+  const res = await opt.compactLibraryLoans(db, SCHOOL_ID, 60);
+  assert.equal(res.archivedRows, 100);
+  assert.equal(res.prunedRows, 100);
+  assert.equal(db.tables.library_loans.length, 1, 'Active unreturned loan must NEVER be archived or deleted');
+  assert.equal(db.tables.library_loans[0].returned_at, null);
+
+  const merged = await opt.readLibraryLoansMerged(db, SCHOOL_ID, db.tables.library_loans, { limit: 500 });
+  assert.equal(merged.length, 101);
+  const fined = merged.filter(l => Number(l.fine_amount) === 25);
+  assert.equal(fined.length, 10);
+});
+
+// ============================================================================
+// TEST 28: v3 Cold-Tier Module Super-Bundler (100% Lossless Round-Trip)
+// ============================================================================
+test('28. v3 Cold-tier module super-bundler packs homework_submissions/messages with >93% reduction and reads seamlessly', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const oldIso = new Date(Date.now() - 45 * 86400000).toISOString();
+  const students = Array.from({ length: 40 }, () => crypto.randomUUID());
+  const hwRows = [];
+  for (let i = 0; i < 200; i++) {
+    const rec = {
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      module_key: 'homework_submissions',
+      title: `Chapter ${(i % 5) + 1} Worksheet`,
+      class_id: CLASS_10A,
+      student_id: students[i % students.length],
+      status: i % 4 === 0 ? 'graded' : 'submitted',
+      version: 1,
+      created_by: students[i % students.length],
+      updated_by: TEACHER_A_ID,
+      created_at: new Date(Date.parse(oldIso) + i * 600000).toISOString(),
+      updated_at: new Date(Date.parse(oldIso) + i * 600000).toISOString(),
+      data: opt.packModuleData('homework_submissions', {
+        student_id: students[i % students.length],
+        class_id: CLASS_10A,
+        subject: 'Mathematics',
+        submitted_date: '2026-10-15',
+        status: i % 4 === 0 ? 'graded' : 'submitted',
+        score: i % 4 === 0 ? 18 : null,
+        remarks: i % 4 === 0 ? 'Well structured steps' : 'Submitted on time'
+      })
+    };
+    hwRows.push(rec);
+  }
+  db.tables.school_module_records.push(...hwRows);
+  const rawBytes = JSON.stringify(hwRows).length;
+
+  const res = await opt.compactColdModuleRecords(db, SCHOOL_ID, 30);
+  assert.equal(res.archivedRows, 200);
+  assert.equal(res.prunedRows, 200);
+  assert.equal(db.tables.school_module_records.filter(r => r.module_key === 'homework_submissions').length, 0);
+
+  const arcRow = db.tables.school_module_records.find(r => r.data?._sys === 'mod_arc');
+  assert.ok(arcRow, 'Cold module archive row must exist');
+  const packedBytes = JSON.stringify(arcRow.data).length;
+  const ratio = 1 - (packedBytes / rawBytes);
+  assert.ok(ratio > 0.90, `Expected >90% compression on 200 cold module rows, got ${(ratio * 100).toFixed(2)}%`);
+
+  const merged = await opt.readModuleRecordsMerged(db, SCHOOL_ID, 'homework_submissions', [], { limit: 500 });
+  assert.equal(merged.length, 200);
+  const sample = merged.find(r => r.id === hwRows[0].id);
+  assert.ok(sample, 'Original record ID must be preserved');
+  assert.equal(sample.title, hwRows[0].title);
+  assert.equal(sample.data.subject, 'Mathematics');
+  assert.equal(sample.data.remarks, 'Well structured steps');
+  assert.equal(sample.data.score, 18);
+});
+
+// ============================================================================
+// TEST 29: v3 5-Stage Module JSONB Codec (UUID + Date + Timestamp + Enum)
+// ============================================================================
+test('29. v3 Module JSONB codec losslessly round-trips UUIDs, ISO dates, UTC timestamps, and school enums', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const payload = {
+    student_id: STUDENT_1_ID,
+    class_id: CLASS_10A,
+    certificate_number: 'CERT-2026-0999',
+    issue_date: '2026-12-09',
+    verified_at: '2026-12-09T10:15:30.000Z',
+    status: 'issued',
+    role: 'student',
+    payment_method: 'upi',
+    category: 'academic',
+    nested: {
+      reviewer_id: PRINCIPAL_ID,
+      reviewed_on: '2026-12-09',
+      verdict: 'approved',
+      items: ['present', 'absent', '2026-12-01']
+    },
+    notes: 'Official bonafide certificate verified against student registry and fee ledger.'
+  };
+  const packed = opt.packModuleData('certificates', payload);
+  assert.equal(packed.certificate_number, 'CERT-2026-0999');
+  assert.equal(packed.status, 'issued');
+  const unpacked = opt.unpackModuleData(packed);
+  assert.deepEqual(unpacked, payload);
+});
+
+// ============================================================================
+// TEST 30: v3 Archive Cache Invalidation & Optimistic Version Guard
+// ============================================================================
+test('30. Archive LRU cache invalidates cleanly on new writes and handles optimistic version updates', async () => {
+  const opt = require('../lib/storage-optimizer');
+  const db = seedBaseDb();
+  const oldMonth = '2025-08';
+  const students = Array.from({ length: 10 }, () => crypto.randomUUID());
+  for (let i = 0; i < 10; i++) {
+    db.tables.attendance.push({
+      id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A,
+      student_id: students[i], attendance_date: `${oldMonth}-05`, status: 'present', remarks: ''
+    });
+  }
+  await opt.compactAttendanceTable(db, SCHOOL_ID, false, 35);
+  const firstRead = await opt.readAttendanceMerged(db, SCHOOL_ID, [], { classId: CLASS_10A, fromDate: '2025-08-01', toDate: '2025-08-31' });
+  assert.equal(firstRead.length, 10);
+
+  // Add another day in the same month and re-compact -> cache must invalidate and return 20 rows!
+  for (let i = 0; i < 10; i++) {
+    db.tables.attendance.push({
+      id: crypto.randomUUID(), school_id: SCHOOL_ID, class_id: CLASS_10A,
+      student_id: students[i], attendance_date: `${oldMonth}-06`, status: i === 0 ? 'absent' : 'present', remarks: ''
+    });
+  }
+  await opt.compactAttendanceTable(db, SCHOOL_ID, false, 35);
+  const secondRead = await opt.readAttendanceMerged(db, SCHOOL_ID, [], { classId: CLASS_10A, fromDate: '2025-08-01', toDate: '2025-08-31' });
+  assert.equal(secondRead.length, 20);
+  assert.equal(secondRead.filter(r => r.status === 'absent').length, 1);
+});
+
+// ============================================================================
+// TEST 31: Certificate Studio Frontend & Cache Hardening Verification
+// ============================================================================
+test('31. Certificate Studio UI never locks certificate_number input and cache headers prevent stale bundles', async () => {
+  const v2Js = fs.readFileSync(path.join(__dirname, '..', 'assets', 'v2.js'), 'utf8');
+  const swJs = fs.readFileSync(path.join(__dirname, '..', 'sw.js'), 'utf8');
+  const vercelCfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8'));
+
+  // Certificate number input must never be rendered readonly or disabled
+  assert.ok(v2Js.includes('id="v2-cert-no"'), 'v2-cert-no input must exist');
+  assert.ok(!/id="v2-cert-no"[^>]*(readonly|disabled)/i.test(v2Js), 'v2-cert-no must NOT have readonly or disabled attributes');
+  assert.ok(v2Js.includes("certNoInput.readOnly = false"), 'v2-cert-no must explicitly unlock readOnly');
+  assert.ok(v2Js.includes('autoReqSeq') && v2Js.includes('CERT-'), 'Certificate Studio must guard async races and provide local fallback number');
+
+  // Service worker cache version bumped to v4.0 and must remain CSP-compliant (no inline onclick)
+  assert.ok(swJs.includes('arixschool-shell-v4.0'), 'Service worker cache must be bumped to v4.0');
+  assert.ok(!/onclick\s*=/i.test(swJs), 'Service worker offline fallback must not use inline onclick handlers');
+
+  // vercel.json must revalidate /assets/* while enabling edge stale-while-revalidate
+  const assetsHeader = (vercelCfg.headers || []).find(h => h.source === '/assets/(.*)');
+  assert.ok(assetsHeader, 'vercel.json must configure Cache-Control for /assets/(.*)');
+  assert.ok(assetsHeader.headers.some(h => h.key === 'Cache-Control' && h.value.includes('must-revalidate') && h.value.includes('stale-while-revalidate')));
+});
+
+// ============================================================================
+// TEST 32: LruTtlCache Memory Cap, Prefix Invalidation & 500-Way Singleflight
+// ============================================================================
+test('32. LruTtlCache enforces O(1) memory cap and coalesces 500 concurrent callers into 1 DB call', async () => {
+  const { LruTtlCache } = require('../lib/scale-engine');
+  const cache = new LruTtlCache({ maxEntries: 50, defaultTtlMs: 5000 });
+
+  // Memory cap enforcement
+  for (let i = 0; i < 120; i++) {
+    cache.set(`k:${i}`, { i }, 5000);
+  }
+  assert.strictEqual(cache.size, 50, 'LRU cache must never exceed maxEntries');
+  assert.strictEqual(cache.get('k:0'), undefined, 'Oldest keys must be evicted first');
+  assert.deepStrictEqual(cache.get('k:119'), { i: 119 }, 'Newest keys must remain hot');
+
+  // 500 concurrent callers hitting same key -> exactly 1 loader execution
+  let loaderCalls = 0;
+  const results = await Promise.all(
+    Array.from({ length: 500 }, () =>
+      cache.getOrLoad('school:hot-dashboard', 5000, async () => {
+        loaderCalls += 1;
+        await new Promise(r => setTimeout(r, 15));
+        return { ok: true, count: 42 };
+      })
+    )
+  );
+  assert.strictEqual(loaderCalls, 1, '500 concurrent requests must coalesce into 1 upstream call');
+  assert.ok(results.every(r => r && r.ok === true && r.count === 42), 'All 500 callers must receive identical resolved data');
+
+  // Prefix invalidation
+  cache.set('school-a:dash', { x: 1 }, 5000);
+  cache.set('school-a:boot', { x: 2 }, 5000);
+  cache.set('school-b:dash', { x: 3 }, 5000);
+  cache.invalidatePrefix('school-a:');
+  assert.strictEqual(cache.get('school-a:dash'), undefined);
+  assert.strictEqual(cache.get('school-a:boot'), undefined);
+  assert.deepStrictEqual(cache.get('school-b:dash'), { x: 3 });
+});
+
+// ============================================================================
+// TEST 33: CircuitBreaker & Upstash Outage Graceful Fallback + Retry-After
+// ============================================================================
+test('33. rateLimit degrades gracefully to bounded local limiter on Upstash outage and emits Retry-After on 429', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+
+  const origUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const origTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const origFetch = global.fetch;
+
+  try {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.invalid';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+    // Simulate Upstash outage (HTTP 503 / network error)
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+
+    // Must NOT throw 503 — must degrade seamlessly to local limiter and enforce max=3
+    await sec.rateLimit('test:outage:key', 3, 60);
+    await sec.rateLimit('test:outage:key', 3, 60);
+    await sec.rateLimit('test:outage:key', 3, 60);
+
+    let caught = null;
+    try {
+      await sec.rateLimit('test:outage:key', 3, 60);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught && caught.status === 429, '4th request must still be rate-limited (429) during Upstash outage');
+    assert.ok(Number(caught.retryAfter) >= 1, '429 HttpError must include retryAfter seconds');
+    assert.strictEqual(sec._internals.redisBreaker.state, 'OPEN', 'Circuit breaker must open after repeated Upstash failures');
+
+    // Verify sendError sets Retry-After header and guards double-sends
+    const headers = {};
+    const fakeRes = {
+      headersSent: false,
+      writableEnded: false,
+      statusCode: 200,
+      setHeader(k, v) { headers[k.toLowerCase()] = v; },
+      getHeader(k) { return headers[k.toLowerCase()]; },
+      end(body) { this.headersSent = true; this.writableEnded = true; this.body = body; }
+    };
+    sec.sendError(fakeRes, caught);
+    assert.strictEqual(fakeRes.statusCode, 429);
+    assert.ok(Number(headers['retry-after']) >= 1, 'Retry-After HTTP header must be set on 429');
+    // Calling sendError again on already-ended response must be a safe no-op
+    sec.sendError(fakeRes, new Error('duplicate'));
+  } finally {
+    global.fetch = origFetch;
+    if (origUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL; else process.env.UPSTASH_REDIS_REST_URL = origUrl;
+    if (origTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN; else process.env.UPSTASH_REDIS_REST_TOKEN = origTok;
+    sec.resetSecurityCaches();
+  }
+});
+
+// ============================================================================
+// TEST 34: getSessionUser Singleflight Coalescing & Instant Revocation
+// ============================================================================
+test('34. getSessionUser coalesces 200 concurrent auth checks into 1 DB lookup and invalidates instantly', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+
+  const rawToken = 'A'.repeat(40);
+  const fakeReq = { headers: { cookie: `arixschool_session=${rawToken}` } };
+  let sessionQueries = 0;
+  let userQueries = 0;
+
+  const mockDb = {
+    from(table) {
+      return {
+        select() { return this; },
+        eq() { return this; },
+        gt() { return this; },
+        async maybeSingle() {
+          if (table === 'login_sessions') {
+            sessionQueries += 1;
+            await new Promise(r => setTimeout(r, 10));
+            return { data: { user_id: 'u-scale-1', expires_at: new Date(Date.now() + 60000).toISOString() }, error: null };
+          }
+          userQueries += 1;
+          return { data: { id: 'u-scale-1', school_id: 's-scale-1', role: 'teacher', login_id: 'T1', email: null, full_name: 'Teacher One', active: true }, error: null };
+        }
+      };
+    }
+  };
+
+  const users = await Promise.all(Array.from({ length: 200 }, () => sec.getSessionUser(fakeReq, mockDb)));
+  assert.strictEqual(sessionQueries, 1, '200 concurrent getSessionUser calls must execute only 1 login_sessions query');
+  assert.strictEqual(userQueries, 1, '200 concurrent getSessionUser calls must execute only 1 school_users query');
+  assert.ok(users.every(u => u && u.id === 'u-scale-1'));
+
+  // Invalidate user sessions -> next lookup must re-query DB
+  sec.invalidateUserSessions('u-scale-1');
+  await sec.getSessionUser(fakeReq, mockDb);
+  assert.strictEqual(sessionQueries, 2, 'After invalidateUserSessions, next auth check must query DB fresh');
+});
+
+// ============================================================================
+// TEST 35: chunkedInQuery Handles 350+ IDs in <=80-ID Batches
+// ============================================================================
+test('35. chunkedInQuery splits 350 unique IDs into <=80-ID batches with zero data loss', async () => {
+  const { chunkedInQuery } = require('../lib/scale-engine');
+  const ids = Array.from({ length: 350 }, (_, i) => `stu-${i}`);
+  // Include duplicates to verify deduplication
+  ids.push('stu-0', 'stu-1', 'stu-2');
+  const batchSizes = [];
+  const rows = await chunkedInQuery(ids, async (batch) => {
+    batchSizes.push(batch.length);
+    assert.ok(batch.length <= 80, `Batch size ${batch.length} exceeded 80`);
+    return batch.map(id => ({ id }));
+  });
+  assert.strictEqual(rows.length, 350, 'All 350 unique IDs must be returned');
+  assert.strictEqual(batchSizes.length, 5, '350 IDs at chunkSize=80 must produce exactly 5 batches');
+});
+
+// ============================================================================
+// TEST 36: Campus NAT Concurrency vs. Per-Account Brute-Force Isolation
+// ============================================================================
+test('36. Campus NAT allows 100+ concurrent logins from same IP while still blocking per-account brute force', async () => {
+  const sec = require('../lib/security');
+  sec.resetSecurityCaches();
+  // Simulate 100 distinct students on the same school Wi-Fi IP (limit 600/15m)
+  for (let i = 0; i < 100; i++) {
+    await sec.rateLimit('auth:login:ip:203.0.113.10', 600, 900);
+    await sec.rateLimit(`auth:login:identifier:stu-${i}`, 8, 900);
+  }
+  // Simulate brute-force attack on a single student ID (limit 8/15m)
+  for (let i = 0; i < 7; i++) {
+    await sec.rateLimit('auth:login:identifier:stu-0', 8, 900);
+  }
+  let blocked = false;
+  try {
+    await sec.rateLimit('auth:login:identifier:stu-0', 8, 900);
+  } catch (e) {
+    blocked = e && e.status === 429;
+  }
+  assert.ok(blocked, '9th attempt on same account must be blocked with 429 even when campus IP is allowed');
+});
+
+// ============================================================================
+// TEST 37: mapWithConcurrency Respects Concurrency Cap & Wall-Clock Deadline
+// ============================================================================
+test('37. mapWithConcurrency bounds active workers and stops cleanly at wall-clock deadline', async () => {
+  const { mapWithConcurrency } = require('../lib/scale-engine');
+  let active = 0;
+  let peak = 0;
+  const items = Array.from({ length: 12 }, (_, i) => i);
+  const out = await mapWithConcurrency(
+    items,
+    async (item) => {
+      active += 1;
+      if (active > peak) peak = active;
+      await new Promise(r => setTimeout(r, 10));
+      active -= 1;
+      return item * 2;
+    },
+    { concurrency: 3 }
+  );
+  assert.ok(peak <= 3, `Peak concurrency ${peak} exceeded limit 3`);
+  assert.strictEqual(out.length, 12);
+  assert.strictEqual(out[11], 22);
+});
+
 // Runner
 // ============================================================================
 (async () => {

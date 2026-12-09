@@ -44,7 +44,43 @@
   }
 
   const inFlightWrites = new Map();
+  const inFlightReads = new Map();
+  const readCache = new Map();
+  const READ_CACHE_TTL_MS = 8000;
+  const READ_CACHE_MAX = 80;
+  const NO_CACHE_READ_ACTIONS = new Set(['check_notifications', 'verify_school_backup', 'export_school_backup']);
   let connState = navigator.onLine === false ? 'offline' : 'online';
+
+  function clearReadCache() {
+    readCache.clear();
+  }
+
+  function safeKeyString(obj) {
+    try { return JSON.stringify(obj || {}); } catch { return String(Date.now()); }
+  }
+
+  function getCachedRead(key) {
+    const entry = readCache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      readCache.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  function setCachedRead(key, value) {
+    if (readCache.has(key)) readCache.delete(key);
+    while (readCache.size >= READ_CACHE_MAX) {
+      const oldest = readCache.keys().next().value;
+      if (oldest === undefined) break;
+      readCache.delete(oldest);
+    }
+    readCache.set(key, { value, expiresAt: Date.now() + READ_CACHE_TTL_MS });
+  }
+
+  window.addEventListener('online', () => emitConnectivity('online'));
+  window.addEventListener('offline', () => emitConnectivity('offline'));
 
   function emitConnectivity(nextState, detail = '') {
     if (nextState === connState && !detail) return;
@@ -104,7 +140,10 @@
       const error = new Error(result.error || 'Request failed. Please retry.');
       error.status = response.status;
       error.code = result.code;
-      error.transient = response.status === 502 || response.status === 503 || response.status === 504 || response.status === 408;
+      const raHeader = Number(response.headers && response.headers.get && response.headers.get('retry-after'));
+      const raVal = Number.isFinite(raHeader) && raHeader > 0 ? raHeader : (Number(result.retryAfter) || 0);
+      if (raVal > 0) error.retryAfter = Math.min(10, raVal);
+      error.transient = response.status === 502 || response.status === 503 || response.status === 504 || response.status === 408 || response.status === 429;
       throw error;
     }
     return result;
@@ -115,28 +154,46 @@
     const canRetry = SAFE_RETRY_ACTIONS.has(act);
     const payload = data ? { ...data } : {};
 
+    const cacheableRead = canRetry && !NO_CACHE_READ_ACTIONS.has(act);
+    const readKey = canRetry ? `${url}:${act}:${safeKeyString(data)}` : null;
+
+    if (cacheableRead && readKey) {
+      const cached = getCachedRead(readKey);
+      if (cached) return cached;
+    }
+    if (readKey && inFlightReads.has(readKey)) {
+      return inFlightReads.get(readKey);
+    }
+
     // Duplicate-submission protection for write actions
     let writeLockKey = null;
-    if (!canRetry && url !== '/api/auth') {
-      if (!payload._idemKey) payload._idemKey = makeIdemKey();
-      writeLockKey = `${url}:${act}:${JSON.stringify(data || {})}`;
-      if (inFlightWrites.has(writeLockKey)) {
-        return inFlightWrites.get(writeLockKey);
+    if (!canRetry) {
+      clearReadCache();
+      if (url !== '/api/auth') {
+        if (!payload._idemKey) payload._idemKey = makeIdemKey();
+        writeLockKey = `${url}:${act}:${safeKeyString(data)}`;
+        if (inFlightWrites.has(writeLockKey)) {
+          return inFlightWrites.get(writeLockKey);
+        }
       }
     }
 
     const exec = async () => {
       try {
-        return await requestOnce(url, act, payload);
+        const res = await requestOnce(url, act, payload);
+        if (cacheableRead && readKey) setCachedRead(readKey, res);
+        return res;
       } catch (err) {
         if (canRetry && err && err.transient && navigator.onLine !== false) {
           emitConnectivity('reconnecting');
           for (const baseMs of [650, 1500, 2800]) {
+            const waitMs = err.retryAfter ? (err.retryAfter * 1000) : baseMs;
             const jitter = Math.floor(Math.random() * 250);
-            await new Promise(r => setTimeout(r, baseMs + jitter));
+            await new Promise(r => setTimeout(r, waitMs + jitter));
             try {
               const out = await requestOnce(url, act, payload);
               emitConnectivity('online');
+              if (cacheableRead && readKey) setCachedRead(readKey, out);
               return out;
             } catch (retryErr) {
               if (!retryErr || !retryErr.transient) throw retryErr;
@@ -145,6 +202,7 @@
           }
         }
         if (err && err.status === 401 && url !== '/api/auth' && !sessionRedirectScheduled) {
+          clearReadCache();
           const path = String(location.pathname || '');
           if (!['/school.html', '/mschool.html', '/index.html', '/', '/account-access.html'].includes(path)) {
             sessionRedirectScheduled = true;
@@ -155,11 +213,13 @@
         throw err;
       } finally {
         if (writeLockKey) inFlightWrites.delete(writeLockKey);
+        if (readKey) inFlightReads.delete(readKey);
       }
     };
 
     const promise = exec();
     if (writeLockKey) inFlightWrites.set(writeLockKey, promise);
+    if (readKey) inFlightReads.set(readKey, promise);
     return promise;
   }
 
@@ -697,7 +757,7 @@
     notifPoller = null;
     if (document.hidden) return;
     notifScheduledDelay = delay;
-    const jitter = Math.floor(Math.random() * 5000);
+    const jitter = Math.floor(Math.random() * Math.max(5000, Math.round(delay * 0.2)));
     notifPoller = setTimeout(async () => {
       notifPoller = null;
       if (document.hidden) return;

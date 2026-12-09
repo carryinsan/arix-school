@@ -1299,10 +1299,18 @@
   // 12. CERTIFICATE GENERATOR (Section 8.5 — Auto-Number + Autofill + PDF)
   // ============================================================
   async function openCertificateGenerator(preselectedStudentId = '') {
-    let boot;
-    try { boot = await ensureBoot(); }
-    catch (err) { toast(err?.message || 'Could not load students for Certificate Studio. Please retry.', 'error'); return; }
-    const students = boot.students || [];
+    let boot = null;
+    try {
+      boot = await ensureBoot();
+    } catch {
+      bootCache = null;
+      try { boot = await ensureBoot(); } catch (err) {
+        const errBody = openOverlay('Certificate Studio', 'Auto-numbered official certificates with automatic student autofill and print-ready PDF.', '<div class="v2-empty">Loading…</div>', true);
+        renderModalError(errBody, err, () => openCertificateGenerator(preselectedStudentId), 'Could not load student list for Certificate Studio.');
+        return;
+      }
+    }
+    const students = (boot && Array.isArray(boot.students)) ? boot.students : [];
     if (!students.length) {
       openOverlay('Certificate Studio', 'Auto-numbered official certificates with automatic student autofill and print-ready PDF.',
         '<div class="v2-empty">No active students found in this school yet. Add a student first to issue a certificate.</div>', true);
@@ -1318,11 +1326,18 @@
           <option value="Merit & Achievement Certificate">Merit &amp; Achievement Certificate</option>
         </select>
       </div>
-      <div class="v2-toolbar">
-        <input type="text" id="v2-cert-no" class="v2-input" style="flex:1" maxlength="100" placeholder="Certificate number (auto-generated or custom)…">
+      <div class="v2-toolbar" style="align-items:flex-end">
+        <div style="flex:1;min-width:210px">
+          <label for="v2-cert-no" style="display:block;font-size:11.5px;font-weight:700;color:#475569;margin-bottom:4px">Certificate Number (auto-generated, editable)</label>
+          <input type="text" id="v2-cert-no" class="v2-input" style="width:100%" maxlength="100" autocomplete="off" placeholder="e.g. CERT-2026-0001">
+        </div>
         <button type="button" class="v2-pill-btn" id="v2-cert-regen" title="Generate a fresh sequential certificate number">Regenerate No.</button>
-        <input type="date" id="v2-cert-date" class="v2-input" value="${esc(todayStr())}">
+        <div>
+          <label for="v2-cert-date" style="display:block;font-size:11.5px;font-weight:700;color:#475569;margin-bottom:4px">Issue Date</label>
+          <input type="date" id="v2-cert-date" class="v2-input" value="${esc(todayStr())}">
+        </div>
       </div>
+      <div id="v2-cert-status" style="font-size:12px;color:#64748b;margin:-6px 0 10px;min-height:16px"></div>
       <textarea id="v2-cert-body" class="v2-input" style="width:100%;min-height:90px" placeholder="Certificate statement (auto-filled from student details)…"></textarea>
       <div class="v2-toolbar" style="margin-top:12px;justify-content:flex-end">
         <button type="button" class="v2-pill-btn primary" id="v2-cert-issue">Save &amp; Print Official PDF</button>
@@ -1333,10 +1348,29 @@
     const certNoInput = body.querySelector('#v2-cert-no');
     const dateInput = body.querySelector('#v2-cert-date');
     const bodyInput = body.querySelector('#v2-cert-body');
+    const statusLine = body.querySelector('#v2-cert-status');
     const regenBtn = body.querySelector('#v2-cert-regen');
     const issueBtn = body.querySelector('#v2-cert-issue');
 
+    // Guarantee input is always editable and never locked
+    certNoInput.readOnly = false;
+    certNoInput.disabled = false;
+    certNoInput.removeAttribute('readonly');
+    certNoInput.removeAttribute('disabled');
+
     let info = null;
+    let userEditedNo = false;
+    let autoReqSeq = 0;
+
+    certNoInput.addEventListener('input', () => {
+      userEditedNo = true;
+      if (statusLine) {
+        statusLine.textContent = certNoInput.value.trim()
+          ? 'Using custom certificate number.'
+          : 'Enter a certificate number or click Regenerate No.';
+      }
+    });
+
     function fillStatement() {
       const ctype = typeSel.value;
       const issueDate = dateInput.value || todayStr();
@@ -1355,27 +1389,40 @@
       return `CERT-${yr}-${suffix}`;
     }
 
+    // Immediately populate statement from boot data so the form is instantly usable
+    fillStatement();
+
     async function refreshAuto(forceNewNumber = false) {
       const sid = studentSel.value;
       if (!sid) return;
+      const reqId = ++autoReqSeq;
+      if (forceNewNumber) userEditedNo = false;
       const existingNo = forceNewNumber ? '' : certNoInput.value.trim();
-      if (!existingNo) certNoInput.placeholder = 'Generating certificate number…';
+      if (statusLine) statusLine.textContent = existingNo ? 'Loading student details…' : 'Generating sequential certificate number…';
       try {
         const payload = { studentId: sid };
         if (existingNo) payload.keepNumber = existingNo;
         const r = await v2('certificate_next_number', payload);
+        if (reqId !== autoReqSeq) return;
         info = r.studentInfo || info;
-        if (r.certificateNumber) certNoInput.value = r.certificateNumber;
+        // Respect anything the user typed while the request was in flight
+        if (r.certificateNumber && !userEditedNo) {
+          certNoInput.value = r.certificateNumber;
+        } else if (r.certificateNumber && !certNoInput.value.trim()) {
+          certNoInput.value = r.certificateNumber;
+        }
         if (r.issueDate && !dateInput.value) dateInput.value = r.issueDate;
         fillStatement();
-      } catch (err) {
-        if (!certNoInput.value.trim()) {
+        if (statusLine) statusLine.textContent = userEditedNo
+          ? 'Using custom certificate number.'
+          : 'Sequential number ready — you can edit it anytime.';
+      } catch {
+        if (reqId !== autoReqSeq) return;
+        if (!userEditedNo && !certNoInput.value.trim()) {
           certNoInput.value = localFallbackCertNo();
         }
         fillStatement();
-        toast(err?.message ? `${err.message} You can edit the certificate number manually.` : 'Auto-number unavailable; editable fallback number applied.', 'error');
-      } finally {
-        certNoInput.placeholder = 'Certificate number (auto-generated or custom)…';
+        if (statusLine) statusLine.textContent = 'Editable certificate number ready (you can customize it before saving).';
       }
     }
 
@@ -1388,11 +1435,14 @@
     issueBtn.addEventListener('click', async () => {
       const sid = studentSel.value;
       const certType = typeSel.value;
-      const certNo = certNoInput.value.trim();
+      let certNo = certNoInput.value.trim();
       const issueDate = dateInput.value || todayStr();
       const statement = bodyInput.value.trim();
       if (!sid) { toast('Please select a student.', 'error'); studentSel.focus(); return; }
-      if (!certNo) { toast('Please enter or generate a certificate number.', 'error'); certNoInput.focus(); return; }
+      if (!certNo) {
+        certNo = localFallbackCertNo();
+        certNoInput.value = certNo;
+      }
       if (!issueDate) { toast('Please choose an issue date.', 'error'); dateInput.focus(); return; }
       issueBtn.disabled = true;
       try {
@@ -1417,10 +1467,19 @@
           statement,
           verificationCode: info?.verificationCode || ''
         });
-        // Automatically prepare the next sequential number for back-to-back issuance
+        userEditedNo = false;
         await refreshAuto(true);
-      } catch (e) { toast(e?.message || 'Could not issue certificate.', 'error'); }
-      finally { issueBtn.disabled = false; }
+      } catch (e) {
+        if (e && e.status === 409) {
+          toast(e.message || 'That certificate number already exists — generating a fresh number.', 'error');
+          userEditedNo = false;
+          await refreshAuto(true);
+        } else {
+          toast(e?.message || 'Could not issue certificate. Please retry.', 'error');
+        }
+      } finally {
+        issueBtn.disabled = false;
+      }
     });
   }
 

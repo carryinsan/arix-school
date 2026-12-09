@@ -31,35 +31,59 @@
     if (updateHash) history.replaceState(null, '', emailMode ? '#email-login' : '#reset');
   }
 
-  async function send(action, payload) {
-    let response;
-    try {
-      response = await fetch('/api/access', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json'
-        },
-        body: JSON.stringify({ action, ...payload })
-      });
-    } catch {
-      throw new Error('Network connection failed. Check your internet connection and retry.');
-    }
+  const activeAccessRequests = new Map();
 
-    let data = {};
+  async function send(action, payload) {
+    const reqKey = `${action}:${JSON.stringify(payload || {})}`;
+    if (activeAccessRequests.has(reqKey)) return activeAccessRequests.get(reqKey);
+
+    const run = (async () => {
+      let response;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+      try {
+        response = await fetch('/api/access', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({ action, ...payload }),
+          ...(controller ? { signal: controller.signal } : {})
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('The request timed out. Check your internet connection and retry.');
+        }
+        throw new Error('Network connection failed. Check your internet connection and retry.');
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      let data = {};
+      try {
+        data = await response.json();
+      } catch {
+        // A non-JSON response is handled as a failed request below.
+      }
+      if (!response.ok || data.ok === false) {
+        const error = new Error(data.error || data.message || 'Request failed. Please try again.');
+        error.status = response.status;
+        throw error;
+      }
+      return data;
+    })();
+
+    activeAccessRequests.set(reqKey, run);
     try {
-      data = await response.json();
-    } catch {
-      // A non-JSON response is handled as a failed request below.
+      return await run;
+    } finally {
+      activeAccessRequests.delete(reqKey);
     }
-    if (!response.ok || data.ok === false) {
-      const error = new Error(data.error || data.message || 'Request failed. Please try again.');
-      error.status = response.status;
-      throw error;
-    }
-    return data;
   }
+
+
 
   function setFormBusy(form, busy, busyLabel = 'Please wait…') {
     form.querySelectorAll('button[type="submit"]').forEach((button) => {

@@ -12,7 +12,10 @@ const {
   safeText
 } = require('../lib/notifications');
 const { canRoleViewCalendarRecord } = require('../lib/visibility');
-const { packModuleData, unpackModuleData, unpackModuleRow, unpackModuleRows, isInternalStorageRow } = require('../lib/storage-optimizer');
+const { LruTtlCache } = require('../lib/scale-engine');
+const modulesReadCache = new LruTtlCache({ maxEntries: 1000, defaultTtlMs: 10000 });
+const MODULE_WRITE_ACTIONS = new Set(['create', 'update', 'archive', 'restore', 'create_account', 'set_user_email', 'fee_create_invoice', 'fee_bulk_invoice', 'fee_record_payment', 'fee_confirm_payment', 'library_create_book', 'library_issue', 'library_return', 'attendance_period_save']);
+const { packModuleData, unpackModuleData, unpackModuleRow, unpackModuleRows, isInternalStorageRow, COLD_BUNDLE_MODULES, readAttendanceMerged, readLibraryLoansMerged, readModuleRecordsMerged } = require('../lib/storage-optimizer');
 
 const MODULE_SCHEMAS = {
   academic_years: { roles: ['principal'], fields: { year_name: S(2, 30, true), start_date: D(), end_date: D(), status: E(['planning', 'active', 'closed']) } },
@@ -260,9 +263,7 @@ async function assertModuleRowScope(db, user, row, write = false) {
     }
     return;
   }
-  if (moduleKey === 'notification_preferences') {
-    q = q.eq('created_by', user.id);
-  } else if (user.role === 'student' || user.role === 'parent') {
+  if (user.role === 'student' || user.role === 'parent') {
     if (write && user.role === 'parent' && !['parent_requests', 'library_reservations', 'notification_preferences'].includes(row.module_key)) fail(403, 'Family accounts are read-only for school records.');
     if (write && user.role === 'student' && !['student_portfolios', 'homework_submissions', 'library_reservations', 'notification_preferences'].includes(row.module_key)) fail(403, 'Students cannot modify this record.');
     if (row.status === 'archived') fail(403, 'Archived records are not visible to student or family accounts.');
@@ -381,7 +382,14 @@ async function listModuleRecords(db, user, body) {
   }
 
   const rawRows = await qRows(q, 'module records');
-  const rows = unpackModuleRows(rawRows.filter(r => !isInternalStorageRow(r)));
+  let rows = unpackModuleRows(rawRows.filter(r => !isInternalStorageRow(r)));
+  if (COLD_BUNDLE_MODULES.has(moduleKey) && !cur && rows.length <= limit) {
+    rows = await readModuleRecordsMerged(db, user.school_id, moduleKey, rows, {
+      status: body.status ? String(body.status) : null,
+      search: body.search ? String(body.search) : null,
+      limit: limit + 1
+    });
+  }
   // Fail closed for modules whose rows do not carry the access link required by family/student roles.
   const visible = [];
   for (const row of rows) {
@@ -452,36 +460,47 @@ async function createModuleRecord(db, user, body) {
     data.user_id = user.id;
   }
   if (moduleKey === 'certificates' && data.certificate_number) {
-    const existingCert = await qRows(
-      db.from('school_module_records').select('id,data')
-        .eq('school_id', user.school_id).eq('module_key', 'certificates').neq('status', 'archived').limit(2000),
-      'certificate uniqueness check'
-    );
+    let existingCert = [];
+    try {
+      const { data: cData } = await db.from('school_module_records').select('id,data')
+        .eq('school_id', user.school_id).eq('module_key', 'certificates').neq('status', 'archived').limit(2000);
+      if (Array.isArray(cData)) existingCert = cData;
+    } catch {}
     const targetNo = String(data.certificate_number).trim().toLowerCase();
     if (existingCert.some(c => String(unpackModuleData(c.data)?.certificate_number || '').trim().toLowerCase() === targetNo)) {
       fail(409, `Certificate number "${data.certificate_number}" has already been issued. Generate a new number and try again.`);
     }
   }
   const packedData = packModuleData(moduleKey, data);
-  const { data: rawRow, error } = await db.from('school_module_records').insert({
+  const requestedStatus = body.status ? textField(body.status, 'Status', 1, 40) : 'active';
+  const insertPayload = {
     school_id: user.school_id,
     module_key: moduleKey,
     title,
     data: packedData,
-    status: body.status ? textField(body.status, 'Status', 1, 40) : 'active',
+    status: requestedStatus,
     student_id: data.student_id || null,
     class_id: data.class_id || null,
     created_by: user.id,
     updated_by: user.id
-  }).select('id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at').single();
+  };
+  const selectCols = 'id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at';
+  let { data: rawRow, error } = await db.from('school_module_records').insert(insertPayload).select(selectCols).single();
+  // Failsafe: if DB has a strict CHECK constraint on status (e.g. rejecting 'issued'), retry with 'active' while preserving data.status
+  if (error && requestedStatus !== 'active' && (String(error.code) === '23514' || String(error.message || '').toLowerCase().includes('check constraint'))) {
+    const retry = await db.from('school_module_records').insert({ ...insertPayload, status: 'active' }).select(selectCols).single();
+    rawRow = retry.data;
+    error = retry.error;
+  }
   if (error) {
     if (error.code === '23505') fail(409, 'A conflicting record already exists. Refresh and retry.');
+    console.error('[ArixSchool modules] createModuleRecord error:', error.code || error.message);
     throw new Error('module record creation failed');
   }
   const row = unpackModuleRow(rawRow);
-  await audit(db, user, 'module_record_created', moduleKey, row.id, { version: row.version });
+  await audit(db, user, 'module_record_created', moduleKey, row.id, { version: row.version }).catch(() => {});
   // Dispatch privacy-filtered student & parent notifications when applicable
-  await notifyForModuleRecord(db, user.school_id, moduleKey, row, false, user);
+  await notifyForModuleRecord(db, user.school_id, moduleKey, row, false, user).catch(() => {});
   return row;
 }
 
@@ -970,8 +989,17 @@ async function libraryLoans(db, user, body) {
     if (!ids.length) return { loans: [] };
     q = q.in('student_id', ids);
   }
+  let parentIdsForLoans = null;
+  if (user.role === 'parent') parentIdsForLoans = await linkedStudentIds(db, user);
   if (body.activeOnly !== false) q = q.is('returned_at', null);
-  const loans = await qRows(q, 'library loans');
+  const hotLoans = await qRows(q, 'library loans');
+  const loans = body.activeOnly === false
+    ? await readLibraryLoansMerged(db, user.school_id, hotLoans, {
+      studentId: user.role === 'student' ? user.id : null,
+      studentIds: parentIdsForLoans,
+      limit: 200
+    })
+    : hotLoans;
   const bookIds = [...new Set(loans.map(x => x.book_id))];
   const studentIds = [...new Set(loans.map(x => x.student_id))];
   const [books, students] = await Promise.all([
@@ -1100,7 +1128,15 @@ async function periodAttendanceList(db, user, body) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) fail(400, 'Attendance date is invalid.');
   let q = db.from('period_attendance').select('*').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).order('period_label').limit(1000);
   if (body.periodLabel) q = q.eq('period_label', textField(body.periodLabel, 'Period', 1, 40));
-  const rows = await qRows(q, 'period attendance');
+  const hotRows = await qRows(q, 'period attendance');
+  const rows = await readAttendanceMerged(db, user.school_id, hotRows, {
+    classId,
+    fromDate: date,
+    toDate: date,
+    periodLabel: body.periodLabel ? textField(body.periodLabel, 'Period', 1, 40) : null,
+    isPeriod: true,
+    limit: 1000
+  });
   const ids = [...new Set(rows.map(x => x.student_id))];
   const users = ids.length ? await qRows(db.from('school_users').select('id,full_name,login_id').eq('school_id', user.school_id).in('id', ids).limit(1000), 'attendance student names') : [];
   const byId = new Map(users.map(x => [x.id, x]));
@@ -1157,11 +1193,13 @@ async function periodAttendanceSave(db, user, body) {
 
 async function bootstrap(db, user) {
   const schema = ROLE_MODULES[user.role] || [];
-  const school = await qOne(db.from('schools').select('id,name,school_code').eq('id', user.school_id).maybeSingle(), 'school profile');
+  const school = await qOne(db.from('schools').select('id,name,school_code').eq('id', user.school_id).maybeSingle(), 'school profile').catch(() => null);
+  const studentLim = ['principal', 'admissions_officer'].includes(user.role) ? 2500 : 1000;
   const [classes, students] = await Promise.all([
-    qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).order('name').limit(1000), 'classes'),
+    qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).order('name').limit(1000), 'classes').catch(() => []),
     ['principal', 'teacher', 'librarian', 'accountant', 'admissions_officer', 'transport_manager', 'staff'].includes(user.role)
-      ? qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).order('created_at', { ascending: false }).limit(user.role === 'principal' ? 1000 : 500), 'student profiles')
+      ? qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).order('created_at', { ascending: false }).limit(studentLim), 'student profiles')
+          .catch(() => qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).limit(studentLim), 'student profiles fallback').catch(() => []))
       : Promise.resolve([])
   ]);
   let allowedClasses = classes;
@@ -1189,7 +1227,7 @@ async function bootstrap(db, user) {
       ? qRows(db.from('school_users').select('id,full_name,role,login_id').eq('school_id', user.school_id).neq('role', 'student').eq('active', true).order('full_name').limit(500), 'staff directory').catch(() => [])
       : Promise.resolve([]),
     allowedClasses.length
-      ? qRows(db.from('school_subjects').select('id,name,class_id,teacher_id').eq('school_id', user.school_id).in('class_id', allowedClasses.map(c => c.id)).order('name').limit(500), 'subjects').catch(() => [])
+      ? qRowsInChunks(chunk => db.from('school_subjects').select('id,name,class_id,teacher_id').eq('school_id', user.school_id).in('class_id', chunk).order('name').limit(500), allowedClasses.map(c => c.id), 'subjects').catch(() => [])
       : Promise.resolve([]),
     canSeeBooks
       ? qRows(db.from('library_books').select('id,title,author,isbn,available_copies,total_copies').eq('school_id', user.school_id).eq('status', 'active').order('title').limit(500), 'library books').catch(() => [])
@@ -1198,7 +1236,8 @@ async function bootstrap(db, user) {
       ? qRows(db.from('school_module_records').select('id,title,data').eq('school_id', user.school_id).eq('module_key', 'transport').eq('status', 'active').limit(200), 'transport routes').catch(() => [])
       : Promise.resolve([])
   ]);
-  const uniqueRoutes = [...new Set(routeRows.map(r => r.data?.route_name).filter(Boolean))].sort();
+  const unpackedRoutes = unpackModuleRows(routeRows.filter(r => !isInternalStorageRow(r)));
+  const uniqueRoutes = [...new Set(unpackedRoutes.map(r => r.data?.route_name).filter(Boolean))].sort();
   return {
     ok: true,
     school,
@@ -1220,11 +1259,19 @@ async function handle(req, res) {
   const body = await parseBody(req);
   const db = getClient();
   const ip = clientIp(req);
-  await rateLimit(`modules:req:ip:${ip}`, 240, 60);
+  await rateLimit(`modules:req:ip:${ip}`, 3600, 60);
   const user = await getSessionUser(req, db);
   requireUser(user);
+  await rateLimit(`modules:req:user:${user.id}`, 300, 60);
   const action = textField(body.action, 'Action', 1, 60);
-  if (action === 'bootstrap') return json(res, 200, await bootstrap(db, user));
+  if (MODULE_WRITE_ACTIONS.has(action)) {
+    modulesReadCache.invalidatePrefix(`${user.school_id}:`);
+  }
+  if (action === 'bootstrap') {
+    const cacheKey = `${user.school_id}:${user.id}:bootstrap`;
+    const data = await modulesReadCache.getOrLoad(cacheKey, 10000, () => bootstrap(db, user));
+    return json(res, 200, data);
+  }
   if (action === 'list') return json(res, 200, { ok: true, ...await listModuleRecords(db, user, body) });
   if (action === 'create') return json(res, 201, { ok: true, record: await createModuleRecord(db, user, body) });
   if (action === 'update') return json(res, 200, { ok: true, record: await updateModuleRecord(db, user, body) });

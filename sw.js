@@ -1,6 +1,6 @@
 'use strict';
 
-const SHELL_CACHE = 'arixschool-shell-v2.3';
+const SHELL_CACHE = 'arixschool-shell-v4.0';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/assets/style.css',
@@ -38,6 +38,13 @@ function safeTargetUrl(url) {
   return '/school.html';
 }
 
+function fetchWithTimeout(req, timeoutMs) {
+  if (typeof AbortController !== 'function') return fetch(req);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(req, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (!req || req.method !== 'GET') return;
@@ -48,25 +55,36 @@ self.addEventListener('fetch', event => {
   // NEVER cache API responses or private data endpoints
   if (url.pathname.startsWith('/api/')) return;
 
-  // Stale-while-revalidate for static CSS/JS/manifest assets (instant loads on mobile networks)
+  // Stale-While-Revalidate for static CSS/JS/manifest assets:
+  // Serves instantly under heavy traffic spikes while updating cleanly in the background.
   if (url.pathname.startsWith('/assets/') || url.pathname === '/manifest.json') {
     event.respondWith(
       caches.open(SHELL_CACHE).then(async cache => {
         const cached = await cache.match(req);
-        const networkPromise = fetch(req).then(res => {
-          if (res && res.ok && res.type === 'basic') cache.put(req, res.clone()).catch(() => {});
-          return res;
-        }).catch(() => null);
-        return cached || (await networkPromise) || new Response('', { status: 503, statusText: 'Offline' });
+        const networkPromise = fetchWithTimeout(req, 8000)
+          .then(res => {
+            if (res && res.ok && res.type === 'basic') {
+              cache.put(req, res.clone()).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+        const fresh = await networkPromise;
+        return fresh || new Response('', { status: 503, statusText: 'Offline' });
       })
     );
     return;
   }
 
-  // Network-first with cached shell fallback for HTML page navigations
+  // Network-first (bounded timeout) with cached shell fallback for HTML page navigations
   if (req.mode === 'navigate' || url.pathname.endsWith('.html') || url.pathname === '/') {
     event.respondWith(
-      fetch(req).then(res => {
+      fetchWithTimeout(req, 9000).then(res => {
         if (res && res.ok && res.type === 'basic') {
           const clone = res.clone();
           caches.open(SHELL_CACHE).then(cache => cache.put(req, clone).catch(() => {}));
@@ -75,7 +93,7 @@ self.addEventListener('fetch', event => {
       }).catch(async () => {
         const cache = await caches.open(SHELL_CACHE);
         return (await cache.match(req)) || (await cache.match('/mschool.html')) || (await cache.match('/school.html')) ||
-          new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Offline · ArixSchool</title><body style="font-family:system-ui,sans-serif;padding:32px;max-width:480px;margin:auto;color:#142033"><h2>You are currently offline</h2><p>Your saved drafts remain safe on this device. Reconnect to Wi-Fi or mobile data and tap Reload.</p><button onclick="location.reload()" style="padding:12px 20px;border-radius:10px;border:0;background:#1d4ed8;color:#fff;font-weight:700;font-size:15px">Reload</button></body>', {
+          new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Offline · ArixSchool</title><body style="font-family:system-ui,sans-serif;padding:32px;max-width:480px;margin:auto;color:#142033"><h2>You are currently offline</h2><p>Your saved drafts remain safe on this device. Reconnect to Wi-Fi or mobile data and tap Reload.</p><a href="" style="display:inline-block;padding:12px 20px;border-radius:10px;background:#1d4ed8;color:#fff;font-weight:700;font-size:15px;text-decoration:none">Reload</a></body></html>', {
             status: 503,
             headers: { 'Content-Type': 'text/html; charset=utf-8' }
           });

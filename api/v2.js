@@ -22,13 +22,22 @@ const {
 } = require('../lib/visibility');
 const { parseXlsxBase64 } = require('../lib/xlsx');
 const { runSmartRemindersForSchool } = require('../lib/reminders');
+const { LruTtlCache } = require('../lib/scale-engine');
+const v2ReadCache = new LruTtlCache({ maxEntries: 1500, defaultTtlMs: 8000 });
 const {
   packModuleData,
   unpackModuleData,
   unpackModuleRow,
   unpackModuleRows,
   isInternalStorageRow,
+  COLD_BUNDLE_MODULES,
   readAttendanceMerged,
+  readAssessmentScoresMerged,
+  readStudentRemarksMerged,
+  readLibraryLoansMerged,
+  readModuleRecordsMerged,
+  readAuditEventsMerged,
+  estimateSchoolStorageStats,
   runStorageOptimizationForSchool
 } = require('../lib/storage-optimizer');
 
@@ -68,7 +77,7 @@ function normalizeModuleRows(rows) {
   let hasPackedOrSys = false;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    if (r && (isInternalStorageRow(r) || (r.data && typeof r.data === 'object' && (r.data._z || r.data._k)))) {
+    if (r && (isInternalStorageRow(r) || (r.data && typeof r.data === 'object' && (r.data._b || r.data._z || r.data._k)))) {
       hasPackedOrSys = true;
       break;
     }
@@ -236,9 +245,9 @@ async function todayDashboard(db, user) {
       qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).limit(2000), 'profiles'),
       qRows(db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).eq('role', 'student').eq('active', true).limit(2000), 'students'),
       qRows(db.from('attendance').select('class_id,student_id,status').eq('school_id', user.school_id).eq('attendance_date', today).limit(3000), 'today att'),
-      qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).gte('attendance_date', past14Days).limit(5000), 'recent att'),
+      qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).gte('attendance_date', past14Days).limit(5000), 'recent att').then(hot => readAttendanceMerged(db, user.school_id, hot, { fromDate: past14Days, limit: 5000 })),
       qRows(db.from('assessments').select('*').eq('school_id', user.school_id).order('assessment_date', { ascending: false }).limit(200), 'assessments'),
-      qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(5000), 'scores'),
+      qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(5000), 'scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { limit: 5000 })),
       qRowsOptional(db.from('school_module_records').select('id,module_key,title,data,status,student_id,class_id,created_at,updated_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['leave', 'expenses', 'admissions', 'documents', 'staff_hr', 'parent_requests', 'report_cards', 'inventory']).order('created_at', { ascending: false }).limit(400), 'module queue'),
       qRowsOptional(db.from('fee_invoices').select('id,invoice_no,student_id,fee_head,amount,discount_amount,due_date,status').eq('school_id', user.school_id).neq('status', 'paid').neq('status', 'cancelled').limit(500), 'outstanding fees'),
       qRowsOptional(db.from('audit_events').select('id,action,entity_type,created_at,metadata').eq('school_id', user.school_id).order('created_at', { ascending: false }).limit(15), 'recent activity')
@@ -382,9 +391,9 @@ async function todayDashboard(db, user) {
       classIds.length ? qRows(db.from('school_classes').select('id,name,section').eq('school_id', user.school_id).in('id', classIds).order('name').limit(200), 'classes') : Promise.resolve([]),
       classIds.length ? qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).in('class_id', classIds).limit(1000), 'profiles') : Promise.resolve([]),
       classIds.length ? qRows(db.from('attendance').select('class_id,student_id,status').eq('school_id', user.school_id).in('class_id', classIds).eq('attendance_date', today).limit(1000), 'today att') : Promise.resolve([]),
-      classIds.length ? qRows(db.from('attendance').select('student_id,status').eq('school_id', user.school_id).in('class_id', classIds).gte('attendance_date', past14Days).limit(3000), 'recent att') : Promise.resolve([]),
+      classIds.length ? qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).in('class_id', classIds).gte('attendance_date', past14Days).limit(3000), 'recent att').then(hot => readAttendanceMerged(db, user.school_id, hot, { classIds, fromDate: past14Days, limit: 3000 })) : Promise.resolve([]),
       classIds.length ? qRows(db.from('assessments').select('*').eq('school_id', user.school_id).in('class_id', classIds).order('assessment_date', { ascending: false }).limit(100), 'assessments') : Promise.resolve([]),
-      classIds.length ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(3000), 'scores') : Promise.resolve([]),
+      classIds.length ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(3000), 'scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { classIds, limit: 3000 })) : Promise.resolve([]),
       qRowsOptional(db.from('school_module_records').select('id,module_key,title,data,status,class_id,student_id,created_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['timetable', 'homework', 'homework_submissions', 'substitutions', 'announcements', 'student_followups']).order('created_at', { ascending: false }).limit(300), 'teacher modules'),
       teacherAuthorizedSubjects(db, user)
     ]);
@@ -471,8 +480,8 @@ async function todayDashboard(db, user) {
     const [childUsers, childProfiles, attRows, scoreRows, feeRows, modRows] = await Promise.all([
       qRows(db.from('school_users').select('id,full_name,login_id').eq('school_id', user.school_id).in('id', childIds).limit(50), 'child users'),
       qRows(db.from('student_profiles').select('user_id,class_id,roll_no').eq('school_id', user.school_id).in('user_id', childIds).limit(50), 'child profiles'),
-      qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).in('student_id', childIds).order('attendance_date', { ascending: false }).limit(1000), 'child att'),
-      qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('student_id', childIds).order('created_at', { ascending: false }).limit(200), 'child scores').then(filterPublishedScores),
+      qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).in('student_id', childIds).order('attendance_date', { ascending: false }).limit(1000), 'child att').then(hot => readAttendanceMerged(db, user.school_id, hot, { studentIds: childIds, limit: 1000 })),
+      qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('student_id', childIds).order('created_at', { ascending: false }).limit(200), 'child scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { studentIds: childIds, limit: 300 })).then(filterPublishedScores),
       qRowsOptional(db.from('fee_invoices').select('id,student_id,invoice_no,fee_head,amount,discount_amount,due_date,status').eq('school_id', user.school_id).in('student_id', childIds).neq('status', 'paid').neq('status', 'cancelled').limit(200), 'child fees'),
       qRowsOptional(db.from('school_module_records').select('id,module_key,title,data,status,class_id,student_id,created_at').eq('school_id', user.school_id).neq('status', 'archived').in('module_key', ['timetable', 'homework', 'homework_submissions', 'announcements', 'calendar', 'events', 'holidays']).order('created_at', { ascending: false }).limit(300), 'family modules')
     ]);
@@ -711,14 +720,14 @@ async function studentProfile360(db, user, body) {
   const [cls, parentLinks, attRows, scores, remarks, fees, loans, modRows] = await Promise.all([
     profile?.class_id ? qOne(db.from('school_classes').select('id,name,section').eq('id', profile.class_id).eq('school_id', user.school_id).maybeSingle(), 'student class') : Promise.resolve(null),
     canSeeContacts ? qRows(db.from('parent_student_links').select('parent_id').eq('school_id', user.school_id).eq('student_id', studentId).limit(10), 'parent links') : Promise.resolve([]),
-    canSeeAcademics ? qRows(db.from('attendance').select('attendance_date,status,remarks').eq('school_id', user.school_id).eq('student_id', studentId).order('attendance_date', { ascending: false }).limit(90), 'student att') : Promise.resolve([]),
-    canSeeAcademics ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(60), 'student scores').then(rows => isFamily ? filterPublishedScores(rows) : rows) : Promise.resolve([]),
-    canSeeAcademics ? qRowsOptional(db.from('student_remarks').select('*').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(30), 'student remarks') : Promise.resolve([]),
+    canSeeAcademics ? qRows(db.from('attendance').select('attendance_date,status,remarks').eq('school_id', user.school_id).eq('student_id', studentId).order('attendance_date', { ascending: false }).limit(90), 'student att').then(hot => readAttendanceMerged(db, user.school_id, hot, { studentId, limit: 180 })) : Promise.resolve([]),
+    canSeeAcademics ? qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(60), 'student scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { studentId, limit: 120 })).then(rows => isFamily ? filterPublishedScores(rows) : rows) : Promise.resolve([]),
+    canSeeAcademics ? qRowsOptional(db.from('student_remarks').select('*').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(30), 'student remarks').then(hot => readStudentRemarksMerged(db, user.school_id, hot, { studentId, classId: profile?.class_id || null, limit: 50 })) : Promise.resolve([]),
     canSeeFees
       ? qRowsOptional(db.from('fee_invoices').select('id,invoice_no,fee_head,academic_year,amount,discount_amount,due_date,status').eq('school_id', user.school_id).eq('student_id', studentId).order('created_at', { ascending: false }).limit(40), 'student fees')
       : Promise.resolve([]),
     canSeeLibrary
-      ? qRowsOptional(db.from('library_loans').select('id,book_id,issued_at,due_date,returned_at').eq('school_id', user.school_id).eq('student_id', studentId).order('issued_at', { ascending: false }).limit(30), 'student loans')
+      ? qRowsOptional(db.from('library_loans').select('id,book_id,issued_at,due_date,returned_at').eq('school_id', user.school_id).eq('student_id', studentId).order('issued_at', { ascending: false }).limit(30), 'student loans').then(hot => readLibraryLoansMerged(db, user.school_id, hot, { studentId, limit: 40 }))
       : Promise.resolve([]),
     qRowsOptional(db.from('school_module_records').select('id,module_key,title,data,status,student_id,class_id,created_at').eq('school_id', user.school_id).neq('status', 'archived')
       .or(profile?.class_id ? `student_id.eq.${studentId},and(module_key.eq.homework,class_id.eq.${profile.class_id})` : `student_id.eq.${studentId}`)
@@ -1172,8 +1181,8 @@ async function rolloverPreview(db, user, body) {
 
   const [profiles, attRows, scores, assessments] = await Promise.all([
     qRows(db.from('student_profiles').select('user_id,roll_no').eq('school_id', user.school_id).eq('class_id', fromClassId).limit(300), 'rollover profiles'),
-    qRows(db.from('attendance').select('student_id,status').eq('school_id', user.school_id).eq('class_id', fromClassId).limit(5000), 'rollover att'),
-    qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(5000), 'rollover scores'),
+    qRows(db.from('attendance').select('student_id,status').eq('school_id', user.school_id).eq('class_id', fromClassId).limit(5000), 'rollover att').then(hot => readAttendanceMerged(db, user.school_id, hot, { classId: fromClassId, limit: 5000 })),
+    qRows(db.from('assessment_scores').select('*').eq('school_id', user.school_id).limit(5000), 'rollover scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { classId: fromClassId, limit: 5000 })),
     qRows(db.from('assessments').select('*').eq('school_id', user.school_id).eq('class_id', fromClassId).limit(200), 'rollover assessments')
   ]);
   const ids = profiles.map(p => p.user_id);
@@ -1377,7 +1386,7 @@ async function gradebookLoad(db, user, body) {
   const aids = assessments.map(a => a.id);
   const [users, scores, draftRows] = await Promise.all([
     qRowsInChunks(chunk => db.from('school_users').select('id,full_name,login_id,active').eq('school_id', user.school_id).in('id', chunk).eq('active', true).limit(200), sids, 'gb students'),
-    qRowsInChunks(chunk => db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('assessment_id', chunk).limit(6000), aids, 'gb scores'),
+    qRowsInChunks(chunk => db.from('assessment_scores').select('*').eq('school_id', user.school_id).in('assessment_id', chunk).limit(6000), aids, 'gb scores').then(hot => readAssessmentScoresMerged(db, user.school_id, hot, { classId, assessmentIds: aids, limit: 6000 })),
     aids.length ? qRowsOptional(db.from('school_module_records').select('id,student_id,class_id,data,status').eq('school_id', user.school_id).eq('module_key', 'gradebook_drafts').eq('class_id', classId).eq('status', 'draft').limit(6000), 'gb drafts') : Promise.resolve([])
   ]);
   const uMap = new Map(users.map(u => [u.id, u]));
@@ -1697,9 +1706,12 @@ async function attendance2Save(db, user, body) {
   if (profiles.length !== ids.length) fail(400, 'All students must belong to the selected class.');
 
   // Check if editing previously saved attendance -> require mandatory correction reason
-  const existing = periodLabel
-    ? await qRows(db.from('period_attendance').select('student_id,status').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).eq('period_label', periodLabel).limit(300), 'att2 existing period')
-    : await qRows(db.from('attendance').select('student_id,status').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).limit(300), 'att2 existing daily');
+  const hotExisting = periodLabel
+    ? await qRows(db.from('period_attendance').select('student_id,status,attendance_date,period_label').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).eq('period_label', periodLabel).limit(300), 'att2 existing period')
+    : await qRows(db.from('attendance').select('student_id,status,attendance_date').eq('school_id', user.school_id).eq('class_id', classId).eq('attendance_date', date).limit(300), 'att2 existing daily');
+  const existing = await readAttendanceMerged(db, user.school_id, hotExisting, {
+    classId, fromDate: date, toDate: date, periodLabel: periodLabel || null, isPeriod: Boolean(periodLabel), limit: 300
+  });
 
   const exMap = new Map(existing.map(x => [x.student_id, x.status]));
   const changes = rows.filter(r => exMap.has(r.studentId) && exMap.get(r.studentId) !== r.status);
@@ -2462,30 +2474,35 @@ async function certificateNextNumber(db, user, body = {}) {
 
   let studentInfo = null;
   if (body.studentId && validUuid(body.studentId)) {
-    const [stu, rawProf, school] = await Promise.all([
-      qOneOptional(db.from('school_users').select('id,full_name,login_id').eq('id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert stu'),
-      qOneOptional(db.from('student_profiles').select('class_id,roll_no,date_of_birth,house').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert prof'),
-      qOneOptional(db.from('schools').select('name,school_code').eq('id', user.school_id).maybeSingle(), 'cert school')
-    ]);
-    // Fallback if student_profiles lacks optional columns like house or date_of_birth
-    const prof = rawProf || await qOneOptional(
-      db.from('student_profiles').select('class_id,roll_no').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(),
-      'cert prof minimal'
-    );
-    const cls = prof?.class_id
-      ? await qOneOptional(db.from('school_classes').select('name,section').eq('id', prof.class_id).eq('school_id', user.school_id).maybeSingle(), 'cert cls')
-      : null;
-    if (stu) {
-      studentInfo = {
-        fullName: stu.full_name,
-        loginId: stu.login_id,
-        rollNo: prof?.roll_no || '',
-        dateOfBirth: prof?.date_of_birth || '',
-        className: classNameOf(cls),
-        schoolName: school?.name || 'ArixSchool',
-        schoolCode: school?.school_code || '',
-        verificationCode: transcriptSignature(`${user.school_id}:${stu.id}:${certificateNumber}`)
-      };
+    try {
+      const [stu, rawProf, school] = await Promise.all([
+        qOneOptional(db.from('school_users').select('id,full_name,login_id').eq('id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert stu'),
+        qOneOptional(db.from('student_profiles').select('class_id,roll_no,date_of_birth,house').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(), 'cert prof'),
+        qOneOptional(db.from('schools').select('name,school_code').eq('id', user.school_id).maybeSingle(), 'cert school')
+      ]);
+      const prof = rawProf || await qOneOptional(
+        db.from('student_profiles').select('class_id,roll_no').eq('user_id', body.studentId).eq('school_id', user.school_id).maybeSingle(),
+        'cert prof minimal'
+      );
+      const cls = prof?.class_id
+        ? await qOneOptional(db.from('school_classes').select('name,section').eq('id', prof.class_id).eq('school_id', user.school_id).maybeSingle(), 'cert cls')
+        : null;
+      if (stu) {
+        let verificationCode = '';
+        try { verificationCode = transcriptSignature(`${user.school_id}:${stu.id}:${certificateNumber}`); } catch {}
+        studentInfo = {
+          fullName: stu.full_name,
+          loginId: stu.login_id,
+          rollNo: prof?.roll_no || '',
+          dateOfBirth: prof?.date_of_birth || '',
+          className: classNameOf(cls),
+          schoolName: school?.name || 'ArixSchool',
+          schoolCode: school?.school_code || '',
+          verificationCode
+        };
+      }
+    } catch (err) {
+      console.warn('[ArixSchool v2] cert studentInfo lookup fallback:', err && err.message ? err.message : 'lookup_error');
     }
   }
   return { ok: true, certificateNumber, issueDate: todayIso(), studentInfo };
@@ -2577,11 +2594,12 @@ async function inventoryAdjustStock(db, user, body) {
 async function activityHistory(db, user, body) {
   requireUser(user, ['principal', 'hr_manager', 'accountant']);
   const limit = Math.min(100, Math.max(1, Number.parseInt(body.limit, 10) || 40));
-  const rows = await qRowsOptional(
+  const hotRows = await qRowsOptional(
     db.from('audit_events').select('id,actor_user_id,action,entity_type,entity_id,metadata,created_at')
       .eq('school_id', user.school_id).order('created_at', { ascending: false }).limit(limit),
     'activity history'
   );
+  const rows = await readAuditEventsMerged(db, user.school_id, hotRows, { limit });
   const actorIds = [...new Set(rows.map(r => r.actor_user_id).filter(Boolean))];
   const actors = actorIds.length ? await qRows(db.from('school_users').select('id,full_name,role').eq('school_id', user.school_id).in('id', actorIds).limit(100), 'audit actors') : [];
   const aMap = new Map(actors.map(a => [a.id, a]));
@@ -2625,15 +2643,25 @@ async function exportSchoolBackup(db, user) {
     fetchAllSchoolRows(db, 'teacher_edit_permissions', 'id,school_id,teacher_id,class_id,can_edit', sid, 'bk teacher edit perms'),
     fetchAllSchoolRows(db, 'parent_student_links', 'id,school_id,parent_id,student_id', sid, 'bk parent links'),
     fetchAllSchoolRows(db, 'assessments', '*', sid, 'bk assessments'),
-    fetchAllSchoolRows(db, 'assessment_scores', '*', sid, 'bk assessment scores'),
-    fetchAllSchoolRows(db, 'attendance', '*', sid, 'bk attendance'),
-    fetchAllSchoolRows(db, 'period_attendance', '*', sid, 'bk period attendance'),
-    fetchAllSchoolRows(db, 'student_remarks', '*', sid, 'bk student remarks'),
+    fetchAllSchoolRows(db, 'assessment_scores', '*', sid, 'bk assessment scores').then(hot => readAssessmentScoresMerged(db, sid, hot, { limit: 100000 })),
+    fetchAllSchoolRows(db, 'attendance', '*', sid, 'bk attendance').then(hot => readAttendanceMerged(db, sid, hot, { isPeriod: false, limit: 200000 })),
+    fetchAllSchoolRows(db, 'period_attendance', '*', sid, 'bk period attendance').then(hot => readAttendanceMerged(db, sid, hot, { isPeriod: true, limit: 200000 })),
+    fetchAllSchoolRows(db, 'student_remarks', '*', sid, 'bk student remarks').then(hot => readStudentRemarksMerged(db, sid, hot, { limit: 100000 })),
     fetchAllSchoolRows(db, 'fee_invoices', '*', sid, 'bk fee invoices'),
     fetchAllSchoolRows(db, 'fee_payments', '*', sid, 'bk fee payments'),
     fetchAllSchoolRows(db, 'library_books', '*', sid, 'bk library books'),
-    fetchAllSchoolRows(db, 'library_loans', '*', sid, 'bk library loans'),
-    fetchAllSchoolRows(db, 'school_module_records', 'id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at', sid, 'bk modules'),
+    fetchAllSchoolRows(db, 'library_loans', '*', sid, 'bk library loans').then(hot => readLibraryLoansMerged(db, sid, hot, { limit: 100000 })),
+    fetchAllSchoolRows(db, 'school_module_records', 'id,school_id,module_key,title,data,status,student_id,class_id,created_by,updated_by,version,created_at,updated_at', sid, 'bk modules').then(async hot => {
+      const merged = [...hot];
+      const seen = new Set(hot.map(r => r.id));
+      for (const mk of COLD_BUNDLE_MODULES) {
+        const allMk = await readModuleRecordsMerged(db, sid, mk, [], { limit: 100000 });
+        for (const r of allMk) {
+          if (r && r.id && !seen.has(r.id)) { seen.add(r.id); merged.push(r); }
+        }
+      }
+      return merged;
+    }),
     fetchAllSchoolRows(db, 'user_notifications', 'id,school_id,user_id,student_id,title,body,attendance_date,status,is_read,created_at', sid, 'bk notifications'),
     fetchAllSchoolRows(db, 'audit_events', 'id,school_id,actor_user_id,action,entity_type,entity_id,metadata,created_at', sid, 'bk audit events')
   ]);
@@ -2928,6 +2956,11 @@ function checkIdempotency(userId, action, key) {
   if (recentIdemKeys.size > 500) {
     for (const [k, ts] of recentIdemKeys) if (now - ts > 60000) recentIdemKeys.delete(k);
   }
+  while (recentIdemKeys.size >= 10000) {
+    const oldest = recentIdemKeys.keys().next().value;
+    if (oldest === undefined) break;
+    recentIdemKeys.delete(oldest);
+  }
   const fullKey = `${userId}:${action}:${clean}`;
   const prev = recentIdemKeys.get(fullKey);
   if (prev && now - prev < 30000) {
@@ -2946,22 +2979,30 @@ async function handle(req, res) {
   const body = await parseBody(req);
   const db = getClient();
   const ip = clientIp(req);
-  await rateLimit(`v2:req:ip:${ip}`, 300, 60);
+  await rateLimit(`v2:req:ip:${ip}`, 3600, 60);
   const user = await getSessionUser(req, db);
   requireUser(user);
+  await rateLimit(`v2:read:${user.id}`, 300, 60);
   const action = textField(body.action, 'Action', 1, 60);
   if (WRITE_ACTIONS.has(action)) {
     await rateLimit(`v2:write:${user.id}`, 120, 60);
     checkIdempotency(user.id, action, body._idemKey);
+    v2ReadCache.invalidatePrefix(`${user.school_id}:`);
   }
 
-  if (action === 'today_dashboard') return json(res, 200, await todayDashboard(db, user));
+  if (action === 'today_dashboard') {
+    const data = await v2ReadCache.getOrLoad(`${user.school_id}:${user.id}:today_dashboard`, 8000, () => todayDashboard(db, user));
+    return json(res, 200, data);
+  }
   if (action === 'global_search') return json(res, 200, await globalSearch(db, user, body));
   if (action === 'student_profile_360') return json(res, 200, await studentProfile360(db, user, body));
   if (action === 'approvals_queue') return json(res, 200, await approvalsQueue(db, user));
   if (action === 'approval_decide') return json(res, 200, await approvalDecide(db, user, body));
   if (action === 'enroll_applicant') return json(res, 201, await enrollApplicant(db, user, body));
-  if (action === 'setup_wizard_status') return json(res, 200, await setupWizardStatus(db, user));
+  if (action === 'setup_wizard_status') {
+    const data = await v2ReadCache.getOrLoad(`${user.school_id}:${user.id}:setup_wizard_status`, 10000, () => setupWizardStatus(db, user));
+    return json(res, 200, data);
+  }
   if (action === 'rollover_preview') return json(res, 200, await rolloverPreview(db, user, body));
   if (action === 'rollover_execute') return json(res, 200, await rolloverExecute(db, user, body));
   if (action === 'gradebook_load') return json(res, 200, await gradebookLoad(db, user, body));
@@ -2989,10 +3030,18 @@ async function handle(req, res) {
     await audit(db, user, 'storage_optimized', 'school', user.school_id, {
       dailyPruned: result.dailyAttendance?.prunedRows || 0,
       periodPruned: result.periodAttendance?.prunedRows || 0,
+      scoresPruned: result.assessmentScores?.prunedRows || 0,
+      remarksPruned: result.studentRemarks?.prunedRows || 0,
+      loansPruned: result.libraryLoans?.prunedRows || 0,
+      coldModulesPruned: result.coldModules?.prunedRows || 0,
       notifsPruned: result.notifications?.deleted || 0,
       auditsPruned: result.auditEvents?.prunedEvents || 0
     });
     return json(res, 200, result);
+  }
+  if (action === 'storage_stats') {
+    requireUser(user, ['principal']);
+    return json(res, 200, await estimateSchoolStorageStats(db, user.school_id));
   }
 
   fail(400, 'Unknown ArixSchool 2.0 action.');
